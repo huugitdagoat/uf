@@ -1,0 +1,3256 @@
+-- LocalScript3 | ReplicatedFirst
+-- Axiom: Rivals AC Bypass v3.0 | Adapted | <10KB
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local lp = Players.LocalPlayer
+
+-- // Crash fallback
+local function crash()
+    local t={}
+    while true do t[#t+1]=string.rep("x",1e6) end
+end
+
+-- // Setmetatable hook — kills MiscellaneousController weak table
+local _stbl
+_stbl = hookfunction(getrenv().setmetatable, newcclosure(function(tbl, mt)
+    if mt and typeof(mt)=="table" and rawget(mt,"__mode")=="kv" then
+        local tr = debug.traceback()
+        if tr:find("MiscellaneousController") then
+            return _stbl({1,2,3},{})
+        end
+    end
+    return _stbl(tbl,mt)
+end))
+
+-- // Config
+local LEARN_PACKETS = 1
+local REAP_TARGET   = "LocalScript3"
+local REAP_EVERY    = 0.5
+local RETRY_AFTER   = 5
+local KEY           = "jdsbau"
+
+-- // Cipher
+local function cipher(s)
+    local o=table.create(#s)
+    for i=1,#s do
+        o[i]=string.char(bit32.bxor(string.byte(s,i),string.byte(KEY,(i-1)%6+1)))
+    end
+    return table.concat(o)
+end
+
+local function isText(s)
+    if #s==0 then return false end
+    for i=1,#s do local b=string.byte(s,i) if b<32 or b>126 then return false end end
+    return true
+end
+
+local function deepCopy(v,seen)
+    if type(v)~="table" then return v end
+    seen=seen or {}
+    if seen[v] then return seen[v] end
+    local t={} seen[v]=t
+    for k,x in pairs(v) do t[deepCopy(k,seen)]=deepCopy(x,seen) end
+    return t
+end
+
+local function count(t)
+    local n=0
+    if type(t)=="table" then for _ in pairs(t) do n=n+1 end end
+    return n
+end
+
+local FMT="%s_UrA_Paster_nn"
+do
+    local ok,r=pcall(string.format,"%*_UrA_Paster_nn","X")
+    if ok and r=="X_UrA_Paster_nn" then FMT="%*_UrA_Paster_nn" end
+end
+
+local function identityPlain() return string.format(FMT,lp.Name) end
+local function identityField() return cipher(identityPlain()) end
+local function clockField()    return cipher(tostring(workspace:GetServerTimeNow())) end
+
+local KNOWNNONCE={}
+
+local function classify(v)
+    local t=type(v)
+    if t=="number" then return "number",v end
+    if t=="table"  then return "table",v end
+    if t=="string" then
+        if KNOWNNONCE[v] then return "nonce",v end
+        local d=cipher(v)
+        if d==identityPlain() then return "identity",d end
+        if isText(d) and tonumber(d) then return "clock",tonumber(d) end
+        return "nonce",v
+    end
+    return t,v
+end
+
+local function dissect(a1)
+    local r={kinds={},maxKey=0,nonce=nil,nonceSlot=nil,descValue=nil}
+    if type(a1)~="table" then return r end
+    for k,v in pairs(a1) do
+        local kind,val=classify(v)
+        r.kinds[k]=kind
+        if type(k)=="number" and k>r.maxKey then r.maxKey=k end
+        if kind=="nonce" and r.nonce==nil then r.nonce,r.nonceSlot=val,k end
+        if kind=="table" then r.descValue=v end
+    end
+    return r
+end
+
+local function validate(d,realIndex)
+    local bad,N={},d.maxKey
+    if N<2 then return{"N="..tostring(N).." < 2"} end
+    if d.kinds[N]~="table" then
+        bad[#bad+1]=string.format("[%d] descriptor missing, got %s",N,tostring(d.kinds[N]))
+    end
+    for k=1,N-1 do
+        local want
+        if k==realIndex then want="nonce"
+        elseif k==1 then want="identity"
+        elseif k==2 then want="clock"
+        else want="number" end
+        if d.kinds[k]~=want then
+            bad[#bad+1]=string.format("[%d] want %s got %s",k,want,tostring(d.kinds[k]))
+        end
+    end
+    return bad
+end
+
+local TPL=nil
+local OUTER={n=5,arg2IsDesc1=false}
+
+local function learn(d)
+    if type(d.descValue)~="table" then return end
+    TPL={desc=deepCopy(d.descValue),descN=count(d.descValue)}
+end
+
+local function build(nonce,realIndex)
+    local N=math.random(1,8)+1
+    local p={}
+    p[1]=identityField()
+    p[2]=clockField()
+    for k=3,N-1 do p[k]=math.random(5,100000) end
+    if type(realIndex)=="number" and realIndex>=1 and realIndex<N then
+        p[realIndex]=nonce
+    end
+    p[N]=(TPL and deepCopy(TPL.desc)) or {{},{1,2,3,4,5},{},{},{},{}}
+    return p,N
+end
+
+-- // Kill previous instance
+do
+    local prev=(getgenv and getgenv() or _G).RV
+    if type(prev)=="table" and type(prev.stop)=="function" then pcall(prev.stop) end
+end
+
+-- // Flexible remote resolve — tries Rivals paths
+local ev
+local function resolveRemote()
+    -- Try known Rivals paths
+    local paths = {
+        function() return ReplicatedStorage:WaitForChild("Remotes",3):WaitForChild("RemoteEvent",3) end,
+        function() return ReplicatedStorage:WaitForChild("RemoteEvent",3) end,
+        function()
+            for _,v in ipairs(ReplicatedStorage:GetDescendants()) do
+                if v:IsA("RemoteEvent") then return v end
+            end
+        end,
+    }
+    for _,fn in ipairs(paths) do
+        local ok,result=pcall(fn)
+        if ok and result then return result end
+    end
+    return nil
+end
+
+ev = resolveRemote()
+if not ev then
+    warn("[RV] remote not found — crashing as fallback")
+    coroutine.wrap(crash)()
+    return
+end
+
+-- // Hook crash on AC client fire
+ev.OnClientEvent:Connect(function(a1)
+    -- if AC fires unexpected kick signal — crash first
+    if type(a1)=="string" and (a1:lower():find("kick") or a1:lower():find("ban")) then
+        coroutine.wrap(crash)()
+    end
+end)
+
+local RV={}
+RV.phase="LEARN"
+RV.running=true
+
+local STAT={learned=0,sent=0,fail=0,suppressed=0,retries=0,
+            inbound=0,gamePackets=0,lawBad=0,killed=0,sweeps=0}
+
+local mine=false
+local last=nil
+local pendingOurs=nil
+local lastInboundAt=0
+
+local function fire(p,N)
+    local desc1=p[N] and p[N][1]
+    if type(desc1)~="table" then desc1={} end
+    local outer={p,OUTER.arg2IsDesc1 and desc1 or {}}
+    mine=true
+    local ok,err=pcall(function() ev:FireServer(table.unpack(outer,1,OUTER.n)) end)
+    mine=false
+    if ok then STAT.sent=STAT.sent+1
+    else STAT.fail=STAT.fail+1 end
+    return ok
+end
+
+ev.OnClientEvent:Connect(function(a1,a2)
+    local nonce
+    if typeof(a1)=="buffer" then nonce=buffer.tostring(a1)
+    elseif type(a1)=="string" then nonce=a1 end
+    if not nonce then return end
+    KNOWNNONCE[nonce]=true
+    STAT.inbound=STAT.inbound+1
+    lastInboundAt=os.clock()
+    local realIndex=(type(a2)=="number") and a2 or 1
+    last={nonce=nonce,realIndex=realIndex}
+    local p,N=build(nonce,realIndex)
+    pendingOurs={packet=p,realIndex=realIndex}
+    if RV.phase=="LIVE" then fire(p,N) end
+end)
+
+local function observe(args)
+    local d=dissect(args[1])
+    STAT.gamePackets=STAT.gamePackets+1
+    OUTER.n=args.n
+    local desc=args[1] and args[1][d.maxKey]
+    OUTER.arg2IsDesc1=(type(desc)=="table" and desc[1]~=nil and args[2]==desc[1])
+    learn(d)
+    local realIndex=pendingOurs and pendingOurs.realIndex or nil
+    local gbad=validate(d,realIndex)
+    local obad=pendingOurs and validate(dissect(pendingOurs.packet),realIndex) or {}
+    if RV.phase=="LEARN" then
+        if #gbad>0 or #obad>0 then
+            STAT.learned=0
+        else
+            STAT.learned=STAT.learned+1
+            if STAT.learned>=LEARN_PACKETS then
+                RV.phase="LIVE"
+                print("[LIVE] takeover active boss man")
+            end
+        end
+    end
+    pendingOurs=nil
+end
+
+local function wrap(f)
+    if type(newcclosure)=="function" then
+        local ok,c=pcall(newcclosure,f)
+        if ok then return c end
+    end
+    return f
+end
+
+local function tap(self,...)
+    if self~=ev or mine then return false end
+    local args=table.pack(...)
+    local suppress=(RV.phase=="LIVE")
+    if suppress then STAT.suppressed=STAT.suppressed+1 end
+    task.defer(function() pcall(observe,args) end)
+    return suppress
+end
+
+local mode,oldFire,oldNamecall="none",nil,nil
+local hookedTarget=nil
+
+local function namecallBody(self,...)
+    if self==ev then
+        local m=(getnamecallmethod and getnamecallmethod()) or ""
+        if m=="FireServer" and tap(self,...) then return end
+    end
+    return oldNamecall(self,...)
+end
+
+-- // Hook
+if type(hookmetamethod)=="function" then
+    local ok=pcall(function()
+        oldNamecall=hookmetamethod(game,"__namecall",wrap(namecallBody))
+    end)
+    if ok and oldNamecall then mode="hookmetamethod" end
+end
+
+if mode=="none" then
+    local ok=pcall(function()
+        hookedTarget=ev.FireServer
+        oldFire=hookfunction(ev.FireServer,wrap(function(self,...)
+            if tap(self,...) then return end
+            return oldFire(self,...)
+        end))
+    end)
+    if ok and oldFire then mode="hookfunction:FireServer" end
+end
+
+-- // Reaper — kills LocalScript3 threads
+local me=coroutine.running()
+local function threadOwner(t)
+    for lvl=1,32 do
+        local ok,s=pcall(debug.info,t,lvl,"s")
+        if not ok or s==nil then break end
+        if type(s)=="string" and s~="" and string.find(s,REAP_TARGET,1,true) then return s end
+    end
+    if type(getscriptfromthread)=="function" then
+        local ok,sc=pcall(getscriptfromthread,t)
+        if ok and typeof(sc)=="Instance" then
+            local n=sc:GetFullName()
+            if string.find(n,REAP_TARGET,1,true) then return n end
+        end
+    end
+    return nil
+end
+
+local function reapSweep()
+    if type(getthreads)~="function" then return end
+    local ok,list=pcall(getthreads)
+    if not ok or type(list)~="table" then return end
+    STAT.sweeps=STAT.sweeps+1
+    local cur=coroutine.running()
+    for _,t in ipairs(list) do
+        if type(t)=="thread" and t~=me and t~=cur and coroutine.status(t)~="dead" then
+            if threadOwner(t) then
+                local killed=pcall(coroutine.close,t)
+                if not killed and type(task.cancel)=="function" then
+                    killed=pcall(task.cancel,t)
+                end
+                if killed then STAT.killed=STAT.killed+1 end
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while RV.running do
+        if RV.phase=="LIVE" then reapSweep() end
+        task.wait(REAP_EVERY)
+    end
+end)
+
+task.spawn(function()
+    while RV.running do
+        task.wait(1)
+        if RV.phase=="LIVE" and last and lastInboundAt>0
+           and os.clock()-lastInboundAt>RETRY_AFTER then
+            STAT.retries=STAT.retries+1
+            local p,N=build(last.nonce,last.realIndex)
+            fire(p,N)
+            lastInboundAt=os.clock()
+        end
+    end
+end)
+
+RV.stats=STAT
+RV.stop=function()
+    RV.running=false
+    RV.phase="LEARN"
+    print("stopped.")
+enda
+
+print("[RV] rivals ac bypass loaded | mode="..mode)
+getgenv().RV=RV
+
+--// Made by philnoob (Claude Opus 5.5)
+-- open button by neteless don’t steal 
+local Players = game:GetService("Players")
+local GuiService = game:GetService("GuiService")
+local TextService = game:GetService("TextService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local localPlayer = Players.LocalPlayer
+local playerGui = localPlayer:WaitForChild("PlayerGui")
+local CFG = {}
+CFG.TITLE = "KiciaHook V2︱improved by huugitz"
+CFG.GUI_NAME = "KiciaUI"
+CFG.FONT = Enum.Font.Ubuntu
+CFG.TEXT_SIZE = 12
+CFG.ROW_TOGGLE = 19
+CFG.ROW_SLIDER = 30
+CFG.ROW_FIELD = 24
+CFG.SECTION_HEADER = 23
+CFG.SECTION_GAP = 5
+CFG.SWATCH_WIDTH = 40
+CFG.SWATCH_PITCH = 43.5
+CFG.POPUP_ROW = 18
+CFG.POPUP_MAX_ROWS = 8
+CFG.LABEL_OFFSET = 18
+CFG.WINDOW_WIDTH = 400
+CFG.WINDOW_HEIGHT = 325
+CFG.FIT_MARGIN = 8
+CFG.MIN_FIT_SCALE = 0.25
+CFG.REFERENCE_WIDTH = 1172
+CFG.REFERENCE_HEIGHT = 764
+CFG.MIN_SHRINK = 0.6
+CFG.MAX_GROWTH = 1.6
+CFG.BIND_MENU_ROW = 14
+CFG.BIND_MENU_TEXT = 12
+CFG.MOBILE_BOX_WIDTH = 50
+CFG.MOBILE_BOX_HEIGHT = 50
+CFG.TAP_SLOP = 6
+CFG.BLACK = Color3.fromRGB(0, 0, 0)
+CFG.WHITE = Color3.fromRGB(255, 255, 255)
+CFG.ACCENT = Color3.fromRGB(58, 164, 210)
+CFG.ACCENT_DARK = Color3.fromRGB(26, 72, 92)
+CFG.MAIN = Color3.fromRGB(31, 31, 31)
+CFG.BACKGROUND = Color3.fromRGB(26, 26, 26)
+CFG.SECTION = Color3.fromRGB(24, 24, 24)
+CFG.OUTLINE = Color3.fromRGB(50, 50, 50)
+CFG.CONTROL = Color3.fromRGB(32, 32, 32)
+CFG.FIELD = Color3.fromRGB(27, 27, 27)
+CFG.SHADE_CONTROL = Color3.fromRGB(196, 196, 196)
+CFG.SHADE_ACCENT = Color3.fromRGB(136, 136, 136)
+CFG.RED = Color3.fromRGB(255, 0, 0)
+CFG.GREEN = Color3.fromRGB(0, 255, 0)
+CFG.CYAN = Color3.fromRGB(0, 216, 255)
+CFG.GREY = Color3.fromRGB(180, 180, 180)
+CFG.PALE_YELLOW = Color3.fromRGB(255, 255, 160)
+CFG.GOLD = Color3.fromRGB(220, 200, 10)
+CFG.BIND_MODES = { "Hold", "Toggle", "Always" }
+CFG.MATERIALS = { "ForceField", "Neon", "Glass", "SmoothPlastic" }
+CFG.MATERIAL_ENUMS = {
+	ForceField = Enum.Material.ForceField,
+	Neon = Enum.Material.Neon,
+	Glass = Enum.Material.Glass,
+	SmoothPlastic = Enum.Material.SmoothPlastic,
+}
+CFG.RAINBOW = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromHSV(0, 1, 1)),
+	ColorSequenceKeypoint.new(1 / 6, Color3.fromHSV(1 / 6, 1, 1)),
+	ColorSequenceKeypoint.new(2 / 6, Color3.fromHSV(2 / 6, 1, 1)),
+	ColorSequenceKeypoint.new(3 / 6, Color3.fromHSV(3 / 6, 1, 1)),
+	ColorSequenceKeypoint.new(4 / 6, Color3.fromHSV(4 / 6, 1, 1)),
+	ColorSequenceKeypoint.new(5 / 6, Color3.fromHSV(5 / 6, 1, 1)),
+	ColorSequenceKeypoint.new(1, Color3.fromHSV(1, 1, 1)),
+})
+local function create(className, properties)
+	local instance = Instance.new(className)
+	for name, value in pairs(properties) do
+		if name ~= "Parent" then
+			instance[name] = value
+		end
+	end
+	instance.Parent = properties.Parent
+	return instance
+end
+local function box(parent, position, size, color, borderColor, inset)
+	return create("Frame", {
+		BackgroundColor3 = color,
+		BorderColor3 = borderColor or CFG.BLACK,
+		BorderMode = inset and Enum.BorderMode.Inset or Enum.BorderMode.Outline,
+		BorderSizePixel = borderColor and 1 or 0,
+		Position = position,
+		Size = size,
+		Parent = parent,
+	})
+end
+local function panel(parent, position, size)
+	return create("Frame", {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Position = position,
+		Size = size,
+		Parent = parent,
+	})
+end
+local function well(parent, position, size, color)
+	local outer = box(parent, position, size, color, CFG.BLACK)
+	local inner = box(outer, UDim2.new(), UDim2.fromScale(1, 1), color, CFG.OUTLINE, true)
+	return outer, inner
+end
+local function shade(frame, bottom)
+	return create("UIGradient", {
+		Color = ColorSequence.new(CFG.WHITE, bottom),
+		Rotation = 90,
+		Parent = frame,
+	})
+end
+local function textObject(className, parent, text, position, size, alignment)
+	return create(className, {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Font = CFG.FONT,
+		Position = position,
+		Size = size,
+		Text = text,
+		TextColor3 = CFG.WHITE,
+		TextSize = CFG.TEXT_SIZE,
+		TextXAlignment = alignment or Enum.TextXAlignment.Left,
+		Parent = parent,
+	})
+end
+local function textWidth(text, size)
+	return TextService:GetTextSize(text, size, CFG.FONT, Vector2.new(1000, 20)).X
+end
+local function hitbox(parent, position, size)
+	return create("TextButton", {
+		AutoButtonColor = false,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Position = position,
+		Size = size,
+		Text = "",
+		Parent = parent,
+	})
+end
+local function accentFill(parent, size)
+	local fill = box(parent, UDim2.new(), size, CFG.ACCENT, CFG.ACCENT_DARK, true)
+	shade(fill, CFG.SHADE_ACCENT)
+	return fill
+end
+local function clippedText(parent, text, position, size)
+	local clip = panel(parent, position, size)
+	clip.ClipsDescendants = true
+	textObject("TextLabel", clip, text, UDim2.new(), UDim2.new(0, 400, 1, 0))
+	return clip
+end
+local function roundTo(value, decimals)
+	local factor = 10 ^ decimals
+	return math.floor(value * factor + 0.5) / factor
+end
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+local function isPointerPress(input)
+	return isPress(input) or input.UserInputType == Enum.UserInputType.MouseButton2
+end
+local function isSamePress(input, press)
+	if press.UserInputType == Enum.UserInputType.Touch then
+		return input == press
+	end
+	return input.UserInputType == press.UserInputType
+end
+local function isInside(object, position)
+	local origin = object.AbsolutePosition
+	local size = object.AbsoluteSize
+	return position.X >= origin.X
+		and position.X <= origin.X + size.X
+		and position.Y >= origin.Y
+		and position.Y <= origin.Y + size.Y
+end
+local function inputName(input)
+	local kind = input.UserInputType
+	if kind == Enum.UserInputType.Keyboard or string.sub(kind.Name, 1, 7) == "Gamepad" then
+		if input.KeyCode ~= Enum.KeyCode.Unknown then
+			return input.KeyCode.Name
+		end
+		return nil
+	end
+	if
+		kind == Enum.UserInputType.MouseButton1
+		or kind == Enum.UserInputType.MouseButton2
+		or kind == Enum.UserInputType.MouseButton3
+	then
+		return kind.Name
+	end
+	return nil
+end
+local function trackDrag(press, onMove, onRelease)
+	local moved
+	local released
+	moved = UserInputService.InputChanged:Connect(function(input)
+		if input == press or input.UserInputType == Enum.UserInputType.MouseMovement then
+			onMove(input.Position)
+		end
+	end)
+	released = UserInputService.InputEnded:Connect(function(input)
+		if isSamePress(input, press) then
+			moved:Disconnect()
+			released:Disconnect()
+			if onRelease then
+				onRelease()
+			end
+		end
+	end)
+end
+local function bindDrag(handle, onMove, onPress, onRelease)
+	handle.InputBegan:Connect(function(input)
+		if isPress(input) then
+			if onPress then
+				onPress(input)
+			end
+			onMove(input.Position)
+			trackDrag(input, onMove, onRelease)
+		end
+	end)
+end
+local function bindHover(handle, target)
+	handle.MouseEnter:Connect(function()
+		target.BorderColor3 = CFG.ACCENT
+	end)
+	handle.MouseLeave:Connect(function()
+		target.BorderColor3 = CFG.OUTLINE
+	end)
+end
+local previous = playerGui:FindFirstChild(CFG.GUI_NAME)
+if previous then
+	previous:Destroy()
+end
+local screen = create("ScreenGui", {
+	DisplayOrder = 1000,
+	Name = CFG.GUI_NAME,
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	Parent = playerGui,
+})
+local positionOverlay = box(
+	screen,
+	UDim2.new(0.5, 0, 0, 18),
+	UDim2.fromOffset(320, 78),
+	Color3.fromRGB(20, 20, 22),
+	Color3.fromRGB(8, 8, 8)
+)
+positionOverlay.AnchorPoint = Vector2.new(0.5, 0)
+positionOverlay.Visible = false
+positionOverlay.ZIndex = 20
+create("UICorner", { CornerRadius = UDim.new(0, 12), Parent = positionOverlay })
+local overlayTop = box(positionOverlay, UDim2.fromOffset(1, 1), UDim2.new(1, -2, 0, 4), CFG.ACCENT, CFG.ACCENT_DARK, true)
+overlayTop.ZIndex = 21
+local overlayTitle = textObject("TextLabel", positionOverlay, CFG.TITLE, UDim2.fromOffset(10, 10), UDim2.new(1, -20, 0, 25), Enum.TextXAlignment.Center)
+overlayTitle.Font = Enum.Font.Code
+overlayTitle.TextSize = 15
+overlayTitle.TextColor3 = CFG.WHITE
+overlayTitle.ZIndex = 21
+local overlayPosition = textObject("TextLabel", positionOverlay, "X: 0.0   Y: 0.0   Z: 0.0", UDim2.fromOffset(10, 40), UDim2.new(1, -20, 0, 25), Enum.TextXAlignment.Center)
+overlayPosition.Font = Enum.Font.Code
+overlayPosition.TextSize = 17
+overlayPosition.TextColor3 = Color3.fromRGB(52, 235, 190)
+overlayPosition.ZIndex = 21
+
+local topInset = GuiService:GetGuiInset()
+local window = box(
+	screen,
+	UDim2.new(0.5, 0, 0.5, -topInset.Y / 2),
+	UDim2.fromOffset(CFG.WINDOW_WIDTH, CFG.WINDOW_HEIGHT),
+	CFG.BLACK
+)
+window.Active = true
+window.AnchorPoint = Vector2.new(0.5, 0.5)
+local menuScale = create("UIScale", { Parent = window })
+local customScale
+local function getScaleLimits()
+	local available = screen.AbsoluteSize
+	local fullHeight = available.Y + topInset.Y
+	local fit = math.max(
+		CFG.MIN_FIT_SCALE,
+		math.min((available.X - CFG.FIT_MARGIN * 2) / CFG.WINDOW_WIDTH, (fullHeight - CFG.FIT_MARGIN * 2) / CFG.WINDOW_HEIGHT)
+	)
+	local proportional = math.min(available.X / CFG.REFERENCE_WIDTH, fullHeight / CFG.REFERENCE_HEIGHT)
+	local default = math.min(fit, math.max(1, proportional))
+	return default, default * CFG.MIN_SHRINK, math.min(fit, default * CFG.MAX_GROWTH)
+end
+local function keepWindowOnScreen()
+	local limit = screen.AbsoluteSize
+	if limit.X <= 0 or limit.Y <= 0 then
+		return
+	end
+	local halfWidth = CFG.WINDOW_WIDTH * menuScale.Scale / 2
+	local halfHeight = CFG.WINDOW_HEIGHT * menuScale.Scale / 2
+	local position = window.Position
+	local minimumY = halfHeight - topInset.Y
+	local centerX = math.clamp(limit.X / 2 + position.X.Offset, halfWidth, math.max(halfWidth, limit.X - halfWidth))
+	local centerY = math.clamp(limit.Y / 2 + position.Y.Offset, minimumY, math.max(minimumY, limit.Y - halfHeight))
+	window.Position = UDim2.new(0.5, centerX - limit.X / 2, 0.5, centerY - limit.Y / 2)
+end
+local function applyScale()
+	local default, lower, upper = getScaleLimits()
+	menuScale.Scale = customScale and math.clamp(customScale, lower, upper) or default
+	keepWindowOnScreen()
+end
+applyScale()
+screen:GetPropertyChangedSignal("AbsoluteSize"):Connect(applyScale)
+local chrome = box(window, UDim2.fromOffset(1, 1), UDim2.new(1, -2, 1, -2), CFG.MAIN, CFG.ACCENT, true)
+textObject("TextLabel", chrome, CFG.TITLE, UDim2.fromOffset(6, 1), UDim2.new(1, -12, 0, 20))
+local bodyOuter = box(chrome, UDim2.fromOffset(5, 19), UDim2.new(1, -10, 1, -24), CFG.BACKGROUND, CFG.OUTLINE, true)
+local body = box(bodyOuter, UDim2.fromOffset(1, 1), UDim2.new(1, -2, 1, -2), CFG.BACKGROUND, CFG.BLACK, true)
+local overlay = panel(screen, UDim2.new(), UDim2.fromScale(1, 1))
+overlay.ZIndex = 10
+local connections = {}
+local activePopup
+local activeCapture
+local menuKey = "RightShift"
+
+-- Shared state read by the feature code at the bottom of the script
+local Flags = {}
+local keyDown = {}
+local bindList = {}
+local flagSetters = {}
+local configStatusLabel
+
+local function closePopup()
+	if activePopup then
+		local popup = activePopup
+		activePopup = nil
+		popup.Frame:Destroy()
+		if popup.OnClose then
+			popup.OnClose()
+		end
+	end
+end
+local function isPopupAnchor(object)
+	return activePopup ~= nil and activePopup.Anchor == object
+end
+local function createPopup(width, height, color)
+	local frame, inner = well(overlay, UDim2.new(), UDim2.fromOffset(width, height), color)
+	create("UIScale", { Scale = menuScale.Scale, Parent = frame })
+	return frame, inner
+end
+local function placePopup(frame, anchor, width, height, alignRight)
+	local scale = menuScale.Scale
+	local scaledWidth = width * scale
+	local scaledHeight = height * scale
+	local origin = anchor.AbsolutePosition
+	local limit = screen.AbsoluteSize
+	local left = alignRight and origin.X + anchor.AbsoluteSize.X - scaledWidth or origin.X
+	local x = math.clamp(left, 2, math.max(2, limit.X - scaledWidth - 2))
+	local y = origin.Y + anchor.AbsoluteSize.Y + 3
+	if y + scaledHeight > limit.Y then
+		y = math.max(2, origin.Y - scaledHeight - 3)
+	end
+	frame.Position = UDim2.fromOffset(x, y)
+end
+local function openList(anchor, options, isSelected, onPick, layout)
+	closePopup()
+	local rowHeight = layout.RowHeight or CFG.POPUP_ROW
+	local width = layout.Width
+	local height = math.min(#options, CFG.POPUP_MAX_ROWS) * rowHeight + 2
+	local frame, inner = createPopup(width, height, CFG.FIELD)
+	local list = create("ScrollingFrame", {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.fromOffset(0, #options * rowHeight),
+		ElasticBehavior = Enum.ElasticBehavior.Never,
+		Position = UDim2.fromOffset(1, 1),
+		ScrollBarThickness = 0,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		Size = UDim2.new(1, -2, 1, -2),
+		Parent = inner,
+	})
+	local buttons = {}
+	local function refresh()
+		for index, button in ipairs(buttons) do
+			button.TextColor3 = isSelected(options[index]) and CFG.ACCENT or CFG.WHITE
+		end
+	end
+	for index, option in ipairs(options) do
+		local button = textObject(
+			"TextButton",
+			list,
+			option,
+			UDim2.fromOffset(0, (index - 1) * rowHeight),
+			UDim2.new(1, 0, 0, rowHeight)
+		)
+		button.AutoButtonColor = false
+		button.BackgroundColor3 = CFG.MAIN
+		button.TextSize = layout.TextSize or CFG.TEXT_SIZE
+		create("UIPadding", { PaddingLeft = UDim.new(0, 5), Parent = button })
+		button.MouseEnter:Connect(function()
+			button.BackgroundTransparency = 0
+		end)
+		button.MouseLeave:Connect(function()
+			button.BackgroundTransparency = 1
+		end)
+		button.Activated:Connect(function()
+			onPick(option)
+			refresh()
+		end)
+		buttons[index] = button
+	end
+	refresh()
+	placePopup(frame, anchor, width, height, layout.AlignRight)
+	activePopup = { Frame = frame, Anchor = anchor, OnClose = layout.OnClose }
+end
+local function openPicker(anchor, initial, onChange)
+	closePopup()
+	local hue, saturation, brightness = initial:ToHSV()
+	local width = 186
+	local height = 172
+	local frame, inner = createPopup(width, height, CFG.SECTION)
+	box(inner, UDim2.fromOffset(1, 1), UDim2.new(1, -2, 0, 2), CFG.ACCENT)
+	local square = box(inner, UDim2.fromOffset(7, 9), UDim2.fromOffset(150, 130), CFG.WHITE, CFG.BLACK)
+	local saturationLayer = box(square, UDim2.new(), UDim2.fromScale(1, 1), CFG.WHITE)
+	create("UIGradient", { Transparency = NumberSequence.new(0, 1), Parent = saturationLayer })
+	local brightnessLayer = box(square, UDim2.new(), UDim2.fromScale(1, 1), CFG.BLACK)
+	create("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(1, 0), Parent = brightnessLayer })
+	local squareCursor = box(square, UDim2.new(), UDim2.fromOffset(4, 4), CFG.WHITE, CFG.BLACK)
+	local squareHit = hitbox(square, UDim2.new(), UDim2.fromScale(1, 1))
+	local hueBar = box(inner, UDim2.fromOffset(164, 9), UDim2.fromOffset(14, 130), CFG.WHITE, CFG.BLACK)
+	create("UIGradient", { Color = CFG.RAINBOW, Rotation = 90, Parent = hueBar })
+	local hueCursor = box(hueBar, UDim2.new(), UDim2.new(1, 2, 0, 2), CFG.WHITE, CFG.BLACK)
+	local hueHit = hitbox(hueBar, UDim2.new(), UDim2.fromScale(1, 1))
+	local _, hexInner = well(inner, UDim2.fromOffset(7, 147), UDim2.new(1, -14, 0, 18), CFG.FIELD)
+	local hexBox = textObject("TextBox", hexInner, "", UDim2.fromOffset(5, 0), UDim2.new(1, -10, 1, 0))
+	hexBox.ClearTextOnFocus = false
+	local function refresh()
+		local color = Color3.fromHSV(hue, saturation, brightness)
+		square.BackgroundColor3 = Color3.fromHSV(hue, 1, 1)
+		squareCursor.Position = UDim2.new(saturation, -2, 1 - brightness, -2)
+		hueCursor.Position = UDim2.new(0, -1, hue, -1)
+		hexBox.Text = "#" .. string.upper(color:ToHex())
+		onChange(color)
+	end
+	bindDrag(squareHit, function(position)
+		saturation = math.clamp((position.X - square.AbsolutePosition.X) / square.AbsoluteSize.X, 0, 1)
+		brightness = 1 - math.clamp((position.Y - square.AbsolutePosition.Y) / square.AbsoluteSize.Y, 0, 1)
+		refresh()
+	end)
+	bindDrag(hueHit, function(position)
+		hue = math.clamp((position.Y - hueBar.AbsolutePosition.Y) / hueBar.AbsoluteSize.Y, 0, 1)
+		refresh()
+	end)
+	hexBox.FocusLost:Connect(function()
+		local valid, color = pcall(Color3.fromHex, hexBox.Text)
+		if valid then
+			hue, saturation, brightness = color:ToHSV()
+		end
+		refresh()
+	end)
+	refresh()
+	placePopup(frame, anchor, width, height)
+	activePopup = { Frame = frame, Anchor = anchor }
+end
+local function addRow(section, height)
+	local row = panel(section.Frame, UDim2.fromOffset(7, section.Height), UDim2.new(1, -14, 0, height))
+	section.Height = section.Height + height
+	return row
+end
+local function buildBind(row, bind, onResize, isMenuKey, flag)
+	local mode = bind[1]
+	local key = bind[2]
+	local capturing = false
+	local longPressed = false
+	local record = { Mode = mode, Key = key, Toggled = false }
+	if flag then
+		Flags[flag .. "_bind"] = record
+		table.insert(bindList, record)
+	end
+	local outer, inner = well(row, UDim2.fromScale(1, 0), UDim2.fromOffset(0, 13), CFG.SECTION)
+	outer.AnchorPoint = Vector2.new(1, 0)
+	local keyLabel = textObject("TextLabel", inner, "", UDim2.new(), UDim2.fromScale(1, 1), Enum.TextXAlignment.Center)
+	local hit = hitbox(outer, UDim2.new(), UDim2.fromScale(1, 1))
+	bindHover(hit, inner)
+	local function refresh()
+		local text = mode .. ": " .. (capturing and "..." or key)
+		local width = textWidth(text, CFG.TEXT_SIZE) + 6
+		keyLabel.Text = text
+		outer.Size = UDim2.fromOffset(width, 13)
+		record.Mode = mode
+		record.Key = key
+		onResize(width + 1)
+	end
+	if flag then
+		flagSetters[flag .. "_bind"] = function(value)
+			if type(value) ~= "table" then return end
+			if value.Mode == "Hold" or value.Mode == "Toggle" or value.Mode == "Always" then
+				mode = value.Mode
+			end
+			if type(value.Key) == "string" and value.Key ~= "" then
+				key = value.Key
+			end
+			record.Toggled = value.Toggled == true
+			refresh()
+		end
+	elseif isMenuKey then
+		flagSetters.__MenuKey = function(value)
+			if type(value) == "string" and value ~= "" then
+				key = value
+				menuKey = value
+				refresh()
+			end
+		end
+	end
+	local function finishCapture(name)
+		capturing = false
+		activeCapture = nil
+		if name == "Backspace" then
+			if not isMenuKey then
+				key = "None"
+			end
+		elseif name and name ~= "Escape" and not (isMenuKey and string.sub(name, 1, 5) == "Mouse") then
+			key = name
+			if isMenuKey then
+				menuKey = name
+			end
+		end
+		refresh()
+	end
+	local function startCapture()
+		closePopup()
+		capturing = true
+		activeCapture = { Anchor = outer, Finish = finishCapture }
+		refresh()
+	end
+	local function toggleModes()
+		if isPopupAnchor(outer) then
+			closePopup()
+			return
+		end
+		local widest = 0
+		for _, option in ipairs(CFG.BIND_MODES) do
+			widest = math.max(widest, textWidth(option, CFG.BIND_MENU_TEXT))
+		end
+		openList(outer, CFG.BIND_MODES, function(option)
+			return option == mode
+		end, function(option)
+			mode = option
+			refresh()
+			closePopup()
+		end, {
+			Width = widest + 12,
+			RowHeight = CFG.BIND_MENU_ROW,
+			TextSize = CFG.BIND_MENU_TEXT,
+			AlignRight = true,
+		})
+	end
+	hit.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch then
+			longPressed = false
+		end
+	end)
+	hit.Activated:Connect(function(input)
+		if longPressed then
+			longPressed = false
+		elseif capturing then
+			finishCapture(input.UserInputType == Enum.UserInputType.MouseButton1 and "MouseButton1" or nil)
+		else
+			startCapture()
+		end
+	end)
+	hit.MouseButton2Click:Connect(function()
+		if capturing then
+			finishCapture("MouseButton2")
+		elseif not isMenuKey then
+			toggleModes()
+		end
+	end)
+	if not isMenuKey then
+		hit.TouchLongPress:Connect(function(_, state)
+			if state == Enum.UserInputState.Begin and not capturing then
+				longPressed = true
+				toggleModes()
+			end
+		end)
+	end
+	refresh()
+end
+local function buildSwatches(row, colors, flag)
+	local count = #colors
+	for index, initial in ipairs(colors) do
+		local color = initial
+		if flag then
+			Flags[flag .. "_c" .. index] = color
+		end
+		local offset = (count - index) * CFG.SWATCH_PITCH + CFG.SWATCH_WIDTH
+		local outer, inner = well(row, UDim2.new(1, -offset, 0, 0), UDim2.fromOffset(CFG.SWATCH_WIDTH, 13), color)
+		if flag then
+			flagSetters[flag .. "_c" .. index] = function(value)
+				if typeof(value) == "Color3" then
+					color = value
+					Flags[flag .. "_c" .. index] = value
+					outer.BackgroundColor3 = value
+					inner.BackgroundColor3 = value
+				end
+			end
+		end
+		local shine = box(inner, UDim2.fromOffset(1, 1), UDim2.new(1, -2, 1, -2), CFG.WHITE)
+		shine.BackgroundTransparency = 0.92
+		create("UIGradient", { Color = ColorSequence.new(CFG.WHITE, CFG.BLACK), Rotation = 90, Parent = shine })
+		local hit = hitbox(row, UDim2.new(1, -offset, 0, 0), UDim2.fromOffset(CFG.SWATCH_WIDTH, 13))
+		bindHover(hit, inner)
+		hit.Activated:Connect(function()
+			if isPopupAnchor(outer) then
+				closePopup()
+				return
+			end
+			openPicker(outer, color, function(value)
+				color = value
+				if flag then
+					Flags[flag .. "_c" .. index] = value
+				end
+				outer.BackgroundColor3 = value
+				inner.BackgroundColor3 = value
+			end)
+		end)
+	end
+	return (count - 1) * CFG.SWATCH_PITCH + CFG.SWATCH_WIDTH + 1
+end
+local positionLabel
+local Builders = {}
+function Builders.Toggle(section, spec)
+	local row = addRow(section, CFG.ROW_TOGGLE)
+	local outer, inner = well(row, UDim2.new(), UDim2.fromOffset(13, 13), CFG.CONTROL)
+	shade(inner, CFG.SHADE_CONTROL)
+	local fill = accentFill(outer, UDim2.fromScale(1, 1))
+	local enabled = spec.Enabled
+	if spec.Flag then
+		Flags[spec.Flag] = enabled
+	end
+	fill.Visible = enabled
+	local label = clippedText(row, spec.Text, UDim2.fromOffset(CFG.LABEL_OFFSET, 0), UDim2.new(1, -CFG.LABEL_OFFSET, 0, 14))
+	local hit = hitbox(row, UDim2.new(), UDim2.new(1, 0, 0, 13))
+	bindHover(hit, inner)
+	local function reserve(width)
+		label.Size = UDim2.new(1, -CFG.LABEL_OFFSET - width, 0, 14)
+		hit.Size = UDim2.new(1, -width, 0, 13)
+	end
+	if spec.Bind then
+		buildBind(row, spec.Bind, reserve, false, spec.Flag)
+	elseif spec.Colors then
+		reserve(buildSwatches(row, spec.Colors, spec.Flag))
+	end
+	local function setEnabled(value)
+		enabled = value == true
+		fill.Visible = enabled
+		if spec.Flag then
+			Flags[spec.Flag] = enabled
+		end
+	end
+	if spec.Flag then
+		flagSetters[spec.Flag] = setEnabled
+	end
+	hit.Activated:Connect(function()
+		setEnabled(not enabled)
+	end)
+end
+function Builders.Slider(section, spec)
+	local row = addRow(section, CFG.ROW_SLIDER)
+	local minimum = spec.Min
+	local maximum = spec.Max
+	local maximumText = tostring(maximum)
+	textObject("TextLabel", row, spec.Text, UDim2.new(), UDim2.new(1, 0, 0, 13))
+	local valueLabel = textObject("TextLabel", row, "", UDim2.new(), UDim2.new(1, -2, 0, 13), Enum.TextXAlignment.Right)
+	local outer, inner = well(row, UDim2.fromOffset(0, 14), UDim2.new(1, 0, 0, 10), CFG.CONTROL)
+	shade(inner, CFG.SHADE_CONTROL)
+	local fill = accentFill(outer, UDim2.fromScale(0, 1))
+	local hit = hitbox(row, UDim2.fromOffset(0, 11), UDim2.new(1, 0, 0, 16))
+	local function setValue(value)
+		local current = math.clamp(roundTo(value, spec.Decimals), minimum, maximum)
+		local alpha = (current - minimum) / (maximum - minimum)
+		fill.Size = UDim2.new(alpha, 2 - 2 * alpha, 1, 0)
+		fill.Visible = alpha > 0
+		valueLabel.Text = tostring(current) .. "/" .. maximumText
+		if spec.Flag then
+			Flags[spec.Flag] = current
+		end
+	end
+	if spec.Flag then
+		flagSetters[spec.Flag] = setValue
+	end
+	bindDrag(hit, function(position)
+		local alpha = math.clamp((position.X - outer.AbsolutePosition.X) / outer.AbsoluteSize.X, 0, 1)
+		setValue(minimum + (maximum - minimum) * alpha)
+	end, function()
+		closePopup()
+		section.Column.ScrollingEnabled = false
+	end, function()
+		section.Column.ScrollingEnabled = true
+	end)
+	bindHover(hit, inner)
+	setValue(spec.Value)
+end
+function Builders.Caption(section, spec)
+	local row = addRow(section, CFG.ROW_TOGGLE)
+	textObject("TextLabel", row, spec.Text, UDim2.new(), UDim2.new(1, 0, 0, 14))
+end
+
+function Builders.Status(section, spec)
+	local row = addRow(section, CFG.ROW_TOGGLE)
+	configStatusLabel = textObject("TextLabel", row, spec.Text, UDim2.new(), UDim2.new(1, 0, 0, 14))
+	configStatusLabel.TextColor3 = CFG.ACCENT
+	configStatusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+end
+
+function Builders.Position(section, spec)
+	local row = addRow(section, CFG.ROW_TOGGLE)
+	positionLabel = textObject("TextLabel", row, spec.Text, UDim2.new(), UDim2.new(1, 0, 0, 14))
+	positionLabel.TextColor3 = CFG.ACCENT
+	positionLabel.TextTruncate = Enum.TextTruncate.AtEnd
+end
+function Builders.Dropdown(section, spec)
+	local row = addRow(section, CFG.ROW_FIELD)
+	local outer, inner = well(row, UDim2.fromOffset(0, -1), UDim2.new(1, 0, 0, 18), CFG.FIELD)
+	local valueLabel = textObject("TextLabel", inner, "", UDim2.fromOffset(5, 0), UDim2.new(1, -22, 1, 1))
+	valueLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	local icon = textObject("TextLabel", inner, "+", UDim2.fromOffset(0, -1), UDim2.new(1, -4, 1, 0), Enum.TextXAlignment.Right)
+	local hit = hitbox(row, UDim2.fromOffset(0, -1), UDim2.new(1, 0, 0, 18))
+	bindHover(hit, inner)
+	local options = spec.Options or {}
+	local chosen = {}
+	for _, option in ipairs(spec.Default or {}) do
+		chosen[option] = true
+	end
+	local function refresh()
+		local names = {}
+		for _, option in ipairs(options) do
+			if chosen[option] then
+				names[#names + 1] = option
+			end
+		end
+		valueLabel.Text = #names > 0 and table.concat(names, ", ") or "None"
+		if spec.Flag then
+			Flags[spec.Flag] = names[1]
+		end
+	end
+	local function setValue(value)
+		chosen = {}
+		if type(value) == "string" then
+			for _, option in ipairs(options) do
+				if option == value then
+					chosen[option] = true
+					break
+				end
+			end
+		end
+		refresh()
+	end
+	local function setOptions(newOptions, preferred)
+		options = type(newOptions) == "table" and newOptions or {}
+		local choice = preferred
+		if type(choice) ~= "string" or not table.find(options, choice) then
+			choice = nil
+			for _, option in ipairs(options) do
+				if chosen[option] then choice = option break end
+			end
+		end
+		if not choice then choice = options[1] end
+		setValue(choice)
+	end
+	if spec.Flag then
+		flagSetters[spec.Flag] = setValue
+	end
+	hit.Activated:Connect(function()
+		if isPopupAnchor(outer) then
+			closePopup()
+			return
+		end
+		if #options == 0 then return end
+		openList(outer, options, function(option)
+			return chosen[option] == true
+		end, function(option)
+			if spec.Multi then
+				chosen[option] = not chosen[option] and true or nil
+				refresh()
+			else
+				chosen = { [option] = true }
+				refresh()
+				closePopup()
+			end
+		end, {
+			Width = outer.AbsoluteSize.X / menuScale.Scale,
+			OnClose = function()
+				icon.Text = "+"
+			end,
+		})
+		icon.Text = "-"
+	end)
+	refresh()
+	if spec.OnBuilt then
+		spec.OnBuilt({ SetOptions = setOptions, SetValue = setValue })
+	end
+end
+
+function Builders.Button(section, spec)
+	local row = addRow(section, CFG.ROW_FIELD)
+	local _, inner = well(row, UDim2.fromOffset(0, -1), UDim2.new(1, 0, 0, 18), CFG.FIELD)
+	local hit = textObject(
+		"TextButton",
+		inner,
+		spec.Text,
+		UDim2.new(),
+		UDim2.fromScale(1, 1),
+		Enum.TextXAlignment.Center
+	)
+	hit.AutoButtonColor = false
+	bindHover(hit, inner)
+	hit.MouseButton1Down:Connect(function()
+		inner.BackgroundColor3 = CFG.MAIN
+	end)
+	hit.MouseButton1Up:Connect(function()
+		inner.BackgroundColor3 = CFG.FIELD
+	end)
+	hit.MouseLeave:Connect(function()
+		inner.BackgroundColor3 = CFG.FIELD
+	end)
+	if spec.Action then
+		hit.Activated:Connect(spec.Action)
+	end
+end
+function Builders.Field(section, spec)
+	local row = addRow(section, CFG.ROW_FIELD)
+	local _, inner = well(row, UDim2.fromOffset(0, -1), UDim2.new(1, 0, 0, 18), CFG.FIELD)
+	local input = textObject("TextBox", inner, "", UDim2.fromOffset(5, 0), UDim2.new(1, -10, 1, 0))
+	input.ClearTextOnFocus = false
+	input.ClipsDescendants = true
+	input.PlaceholderText = spec.Placeholder
+	input.PlaceholderColor3 = CFG.GREY
+	if spec.OnBuilt then
+		spec.OnBuilt(input)
+	end
+end
+function Builders.MenuKey(section, spec)
+	local row = addRow(section, CFG.ROW_TOGGLE)
+	local label = clippedText(row, spec.Text, UDim2.new(), UDim2.new(1, 0, 0, 13))
+	buildBind(row, { "Toggle", spec.Key }, function(width)
+		label.Size = UDim2.new(1, -width, 0, 13)
+	end, true)
+end
+local function buildSection(column, spec)
+	local frame = box(column, UDim2.new(), UDim2.new(1, 1, 0, 0), CFG.SECTION, CFG.OUTLINE, true)
+	box(frame, UDim2.fromOffset(1, 1), UDim2.new(1, -2, 1, -2), CFG.SECTION, CFG.BLACK, true)
+	box(frame, UDim2.fromOffset(2, 2), UDim2.new(1, -4, 0, 2), CFG.ACCENT)
+	textObject("TextLabel", frame, spec.Title, UDim2.fromOffset(5, 4), UDim2.new(1, -10, 0, 18))
+	local section = { Column = column, Frame = frame, Height = CFG.SECTION_HEADER }
+	for _, row in ipairs(spec.Rows) do
+		Builders[row.Kind](section, row)
+	end
+	frame.Size = UDim2.new(1, 1, 0, section.Height + 1)
+	return section
+end
+local function buildColumn(host, position, sections)
+	local column = create("ScrollingFrame", {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ElasticBehavior = Enum.ElasticBehavior.Never,
+		Position = position,
+		ScrollBarThickness = 0,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		Size = UDim2.new(0.5, -10, 1, -11),
+		Parent = host,
+	})
+	local offset = 0
+	for _, spec in ipairs(sections) do
+		local section = buildSection(column, spec)
+		section.Frame.Position = UDim2.fromOffset(0, offset)
+		offset = offset + section.Height + 1 + CFG.SECTION_GAP
+	end
+	column.CanvasSize = UDim2.fromOffset(0, math.max(offset - CFG.SECTION_GAP, 0))
+	column:GetPropertyChangedSignal("CanvasPosition"):Connect(closePopup)
+end
+local function buildTabs(host, pages, renderPage)
+	local count = #pages
+	local strip = panel(host, UDim2.fromOffset(6, 7), UDim2.new(1, -12, 0, 21))
+	strip.ZIndex = 2
+	local _, container = well(host, UDim2.fromOffset(6, 27), UDim2.new(1, -12, 1, -33), CFG.MAIN)
+	local tabs = {}
+	local function select(selected)
+		closePopup()
+		for index, tab in ipairs(tabs) do
+			local active = index == selected
+			tab.Face.BackgroundColor3 = active and CFG.MAIN or CFG.BACKGROUND
+			tab.Blocker.Visible = active
+			tab.Content.Visible = active
+		end
+	end
+	for index, page in ipairs(pages) do
+		local slot = panel(
+			strip,
+			UDim2.new((index - 1) / count, index - 1, 0, 0),
+			UDim2.new(1 / count, index == count and -3 or -5, 1, 0)
+		)
+		box(slot, UDim2.fromOffset(-1, -1), UDim2.new(1, 2, 1, 0), CFG.BLACK)
+		local face = box(slot, UDim2.new(), UDim2.fromScale(1, 1), CFG.BACKGROUND, CFG.OUTLINE, true)
+		local blocker = box(slot, UDim2.new(0, 1, 1, -1), UDim2.new(1, -2, 0, 1), CFG.MAIN)
+		local button = textObject(
+			"TextButton",
+			slot,
+			page.Name,
+			UDim2.fromOffset(0, -1),
+			UDim2.new(1, 0, 1, 1),
+			Enum.TextXAlignment.Center
+		)
+		button.AutoButtonColor = false
+		button.Activated:Connect(function()
+			select(index)
+		end)
+		local content = panel(container, UDim2.new(), UDim2.fromScale(1, 1))
+		tabs[index] = { Face = face, Blocker = blocker, Content = content }
+		renderPage(content, page)
+	end
+	select(1)
+end
+local function renderPage(host, page)
+	if page.Pages then
+		buildTabs(host, page.Pages, renderPage)
+	else
+		buildColumn(host, UDim2.fromOffset(6, 5), page.Left)
+		buildColumn(host, UDim2.new(0.5, 3, 0, 5), page.Right)
+	end
+end
+local SWAP_LABEL = false -- Keep the mobile button label as "Open".
+local mobileBox = create("Frame", {
+	BackgroundColor3 = Color3.fromRGB(48, 48, 48),
+	BackgroundTransparency = 0.28,
+	BorderColor3 = Color3.fromRGB(28, 28, 28),
+	BorderSizePixel = 1,
+	Position = UDim2.new(0.5, 0, 0, 8), -- Top-middle, fully on-screen.
+	AnchorPoint = Vector2.new(0.5, 0),
+	Size = UDim2.fromOffset(72, 34),
+	Visible = UserInputService.TouchEnabled,
+	ZIndex = 5,
+	Parent = screen,
+})
+create("UICorner", { CornerRadius = UDim.new(0, 8), Parent = mobileBox })
+
+local mobileInner = create("Frame", {
+	BackgroundColor3 = Color3.fromRGB(38, 38, 38),
+	BackgroundTransparency = 0.42,
+	BorderColor3 = Color3.fromRGB(65, 65, 65),
+	BorderMode = Enum.BorderMode.Inset,
+	BorderSizePixel = 1,
+	Size = UDim2.fromScale(1, 1),
+	ZIndex = 6,
+	Parent = mobileBox,
+})
+create("UICorner", { CornerRadius = UDim.new(0, 7), Parent = mobileInner })
+
+local mobileButton = textObject(
+	"TextButton",
+	mobileInner,
+	"Open",
+	UDim2.new(),
+	UDim2.fromScale(1, 1),
+	Enum.TextXAlignment.Center
+)
+mobileButton.ZIndex = 7
+mobileButton.AutoButtonColor = false
+mobileButton.Text = "Open"
+mobileButton.TextColor3 = CFG.WHITE
+mobileButton.Font = Enum.Font.Ubuntu
+mobileButton.TextSize = 14
+mobileButton.TextYAlignment = Enum.TextYAlignment.Center
+mobileButton.TextStrokeTransparency = 0.75
+local function setMenuVisible(visible)
+	closePopup()
+	window.Visible = visible
+	mobileButton.Text = (SWAP_LABEL and visible) and "Close" or "Open"
+end
+
+-- Drag removed completely, button stays put
+mobileButton.Activated:Connect(function()
+	setMenuVisible(not window.Visible)
+end)
+
+local dragHandle = hitbox(chrome, UDim2.new(), UDim2.new(1, 0, 0, 19))
+dragHandle.Modal = true
+local dragStart
+local dragOrigin
+bindDrag(dragHandle, function(position)
+	local delta = position - dragOrigin
+	window.Position = UDim2.new(
+		dragStart.X.Scale,
+		dragStart.X.Offset + delta.X,
+		dragStart.Y.Scale,
+		dragStart.Y.Offset + delta.Y
+	)
+	keepWindowOnScreen()
+end, function(input)
+	closePopup()
+	dragStart = window.Position
+	dragOrigin = input.Position
+end)
+local function toggle(text, enabled, options)
+	local row = options or {}
+	row.Kind = "Toggle"
+	row.Text = text
+	row.Enabled = enabled
+	return row
+end
+local function flagged(name, row)
+	row.Flag = name
+	return row
+end
+local function slider(text, value, minimum, maximum, decimals, flag)
+	return {
+		Kind = "Slider",
+		Text = text,
+		Value = value,
+		Min = minimum,
+		Max = maximum,
+		Decimals = decimals,
+		Flag = flag,
+	}
+end
+local function caption(text)
+	return { Kind = "Caption", Text = text }
+end
+
+local function positionRow(text)
+	return { Kind = "Position", Text = text }
+end
+local function dropdown(options, default, multi, flag)
+	return { Kind = "Dropdown", Options = options, Default = default, Multi = multi, Flag = flag }
+end
+local function button(text, action)
+	return { Kind = "Button", Text = text, Action = action }
+end
+local function field(placeholder)
+	return { Kind = "Field", Placeholder = placeholder }
+end
+local function menuKeyRow(text, key)
+	return { Kind = "MenuKey", Text = text, Key = key }
+end
+local function bindable(mode, key)
+	return { Bind = { mode, key } }
+end
+local function tinted(...)
+	return { Colors = { ... } }
+end
+local fakePositionTeleport
+
+-- Named GUI configurations are stored separately from Unlock All's cosmetic data.
+local CONFIG_ROOT = "KiciaHook"
+local CONFIG_FOLDER = CONFIG_ROOT .. "/Configs"
+local HttpService = game:GetService("HttpService")
+local configNameInput
+local configListApi
+local configMemory = {}
+
+local function setConfigStatus(message, isError)
+	if configStatusLabel then
+		configStatusLabel.Text = tostring(message)
+		configStatusLabel.TextColor3 = isError and CFG.RED or CFG.ACCENT
+	end
+	if isError then warn("[KiciaHook Config] " .. tostring(message)) end
+end
+
+local function ensureConfigFolder()
+	if type(makefolder) ~= "function" then return end
+	pcall(makefolder, CONFIG_ROOT)
+	pcall(makefolder, CONFIG_FOLDER)
+end
+
+local function cleanConfigName(rawName)
+	if type(rawName) ~= "string" then return nil end
+	local name = rawName:match("^%s*(.-)%s*$") or ""
+	name = name:gsub("[^%w_%-]", "_"):sub(1, 32)
+	if name == "" then return nil end
+	return name
+end
+
+local function configPath(name)
+	return CONFIG_FOLDER .. "/" .. name .. ".json"
+end
+
+local function configExists(name)
+	if configMemory[name] ~= nil then return true end
+	if type(isfile) == "function" then
+		local ok, exists = pcall(isfile, configPath(name))
+		return ok and exists == true
+	end
+	return false
+end
+
+local function getConfigNames()
+	local names, seen = {}, {}
+	if type(listfiles) == "function" then
+		ensureConfigFolder()
+		local ok, paths = pcall(listfiles, CONFIG_FOLDER)
+		if ok and type(paths) == "table" then
+			for _, path in ipairs(paths) do
+				if type(path) == "string" then
+					local normalizedPath = path:gsub("\\", "/")
+					local base = normalizedPath:match("([^/]+)%.json$")
+					local name = base and cleanConfigName(base)
+					if name and not seen[name] then
+						seen[name] = true
+						names[#names + 1] = name
+					end
+				end
+			end
+		end
+	end
+	for name in pairs(configMemory) do
+		if not seen[name] then
+			seen[name] = true
+			names[#names + 1] = name
+		end
+	end
+	table.sort(names)
+	if #names == 0 then names[1] = "No configs" end
+	return names
+end
+
+local function encodeConfigValue(value)
+	if typeof(value) == "Color3" then
+		return { __type = "Color3", r = value.R, g = value.G, b = value.B }
+	end
+	local kind = type(value)
+	if kind == "boolean" or kind == "number" or kind == "string" then
+		return value
+	end
+	return nil
+end
+
+local function decodeConfigValue(value)
+	if type(value) == "table" and value.__type == "Color3" then
+		local r, g, b = tonumber(value.r), tonumber(value.g), tonumber(value.b)
+		if r and g and b then
+			return Color3.new(math.clamp(r, 0, 1), math.clamp(g, 0, 1), math.clamp(b, 0, 1))
+		end
+	end
+	return value
+end
+
+local function makeConfigSnapshot()
+	local savedFlags, savedBinds = {}, {}
+	for key, value in pairs(Flags) do
+		if key ~= "ConfigSelected" and type(key) == "string" then
+			if key:sub(-5) == "_bind" and type(value) == "table" then
+				local flag = key:sub(1, #key - 5)
+				savedBinds[flag] = {
+					Mode = value.Mode,
+					Key = value.Key,
+					Toggled = value.Toggled == true,
+				}
+			else
+				local encoded = encodeConfigValue(value)
+				if encoded ~= nil then savedFlags[key] = encoded end
+			end
+		end
+	end
+	return {
+		Version = 1,
+		Flags = savedFlags,
+		Binds = savedBinds,
+		MenuKey = menuKey,
+	}
+end
+
+local function writeNamedConfig(name)
+	local snapshot = makeConfigSnapshot()
+	local okEncode, encoded = pcall(function()
+		return HttpService:JSONEncode(snapshot)
+	end)
+	if not okEncode then return false, "Could not encode config: " .. tostring(encoded) end
+	if type(writefile) == "function" then
+		ensureConfigFolder()
+		local okWrite, err = pcall(writefile, configPath(name), encoded)
+		if not okWrite then return false, "Could not write config: " .. tostring(err) end
+		configMemory[name] = true
+		return true, "Saved config '" .. name .. "'"
+	end
+	configMemory[name] = snapshot
+	return true, "Saved in memory only (executor file APIs unavailable)"
+end
+
+local function readNamedConfig(name)
+	if type(readfile) == "function" then
+		local okRead, raw = pcall(readfile, configPath(name))
+		if okRead and type(raw) == "string" and raw ~= "" then
+			local okDecode, decoded = pcall(function() return HttpService:JSONDecode(raw) end)
+			if okDecode and type(decoded) == "table" then return decoded end
+			return nil, "Config file is invalid JSON"
+		end
+	end
+	local memoryValue = configMemory[name]
+	if type(memoryValue) == "table" then return memoryValue end
+	if type(memoryValue) == "string" then
+		local okDecode, decoded = pcall(function() return HttpService:JSONDecode(memoryValue) end)
+		if okDecode and type(decoded) == "table" then return decoded end
+	end
+	return nil, "Could not read config '" .. name .. "'"
+end
+
+local function refreshConfigList(preferred)
+	local names = getConfigNames()
+	local choice = preferred or Flags.ConfigSelected
+	if choice == "No configs" or not table.find(names, choice) then choice = names[1] end
+	if configListApi then configListApi.SetOptions(names, choice) end
+	if choice and choice ~= "No configs" then Flags.ConfigSelected = choice end
+	return names
+end
+
+local function selectedConfigName()
+	local name = Flags.ConfigSelected
+	if type(name) == "string" and name ~= "" and name ~= "No configs" then
+		return cleanConfigName(name)
+	end
+	return nil
+end
+
+local function createConfig()
+	local name = cleanConfigName(configNameInput and configNameInput.Text or "")
+	if not name then setConfigStatus("Enter a valid config name", true) return end
+	if configExists(name) then setConfigStatus("Config already exists. Use Save to overwrite it.", true) return end
+	local ok, message = writeNamedConfig(name)
+	if not ok then setConfigStatus(message, true) return end
+	if configNameInput then configNameInput.Text = name end
+	refreshConfigList(name)
+	setConfigStatus(message)
+end
+
+local function saveConfigProfile()
+	local name = selectedConfigName() or cleanConfigName(configNameInput and configNameInput.Text or "")
+	if not name then setConfigStatus("Select a config or enter a name", true) return end
+	local ok, message = writeNamedConfig(name)
+	if not ok then setConfigStatus(message, true) return end
+	if configNameInput then configNameInput.Text = name end
+	refreshConfigList(name)
+	setConfigStatus(message)
+end
+
+local function loadConfigProfile()
+	local name = selectedConfigName()
+	if not name then setConfigStatus("Select a config to load", true) return end
+	local data, readError = readNamedConfig(name)
+	if not data then setConfigStatus(readError or "Could not load config", true) return end
+	if type(data.Flags) ~= "table" then setConfigStatus("Config has no saved settings", true) return end
+	for key, savedValue in pairs(data.Flags) do
+		if key ~= "ConfigSelected" and type(key) == "string" and key:sub(-5) ~= "_bind" then
+			local value = decodeConfigValue(savedValue)
+			local setter = flagSetters[key]
+			if setter then
+				local ok, err = pcall(setter, value)
+				if not ok then warn("[KiciaHook Config] Failed to apply " .. key .. ": " .. tostring(err)) end
+			else
+				Flags[key] = value
+			end
+		end
+	end
+	if type(data.Binds) == "table" then
+		for flag, bindData in pairs(data.Binds) do
+			local setter = flagSetters[flag .. "_bind"]
+			if setter then
+				local ok, err = pcall(setter, bindData)
+				if not ok then warn("[KiciaHook Config] Failed to apply bind " .. flag .. ": " .. tostring(err)) end
+			end
+		end
+	end
+	if type(data.MenuKey) == "string" then
+		local setter = flagSetters.__MenuKey
+		if setter then setter(data.MenuKey) else menuKey = data.MenuKey end
+	end
+	table.clear(keyDown)
+	if configNameInput then configNameInput.Text = name end
+	Flags.ConfigSelected = name
+	setConfigStatus("Loaded config '" .. name .. "'")
+end
+
+local function deleteConfigProfile()
+	local name = selectedConfigName()
+	if not name then setConfigStatus("Select a config to delete", true) return end
+	local path = configPath(name)
+	local memoryOnly = type(configMemory[name]) == "table" or type(configMemory[name]) == "string"
+	if not memoryOnly then
+		if type(delfile) ~= "function" then
+			setConfigStatus("Delete is unavailable in this executor", true)
+			return
+		end
+		local ok, err = pcall(delfile, path)
+		if not ok then setConfigStatus("Could not delete config: " .. tostring(err), true) return end
+	end
+	configMemory[name] = nil
+	refreshConfigList()
+	setConfigStatus("Deleted config '" .. name .. "'")
+end
+
+local configListRow = dropdown({ "No configs" }, { "No configs" }, false, "ConfigSelected")
+configListRow.OnBuilt = function(api)
+	configListApi = api
+	refreshConfigList()
+end
+local configNameRow = field("Config name")
+configNameRow.OnBuilt = function(input) configNameInput = input end
+local function statusRow(text)
+	return { Kind = "Status", Text = text }
+end
+
+local Menu = {
+	{
+		Name = "Lua",
+		Pages = {
+		{
+			Name = "Voidspam",
+			Left = {
+			{
+				Title = "Void",
+				Rows = {
+					flagged("VoidEnabled", toggle("Enabled", false, bindable("Toggle", "None"))),
+					flagged("VoidReturn", toggle("Return To Start On Disable", true)),
+					slider("Wait At Target (ms)", 0, 0, 2000, 0, "VoidWait"),
+				},
+			},
+			{
+				Title = "Speed",
+				Rows = {
+					slider("Speed (studs/s)", 3000, 1, 50000, 0, "VoidSpeed"),
+					flagged("VoidRandomSpeed", toggle("Random Speed", false)),
+					slider("Min Speed", 500, 1, 50000, 0, "VoidSpeedMin"),
+					slider("Max Speed", 8000, 1, 50000, 0, "VoidSpeedMax"),
+				},
+			},
+		},
+		Right = {
+			{
+				Title = "X Range",
+				Rows = {
+					slider("Min X", -200000, -500000, 500000, 0, "VoidMinX"),
+					slider("Max X", 200000, -500000, 500000, 0, "VoidMaxX"),
+				},
+			},
+			{
+				Title = "Y Range",
+				Rows = {
+					slider("Min Y", 100, -5000, 5000, 0, "VoidMinY"),
+					slider("Max Y", 500, -5000, 5000, 0, "VoidMaxY"),
+				},
+			},
+			{
+				Title = "Z Range",
+				Rows = {
+					slider("Min Z", -200000, -500000, 500000, 0, "VoidMinZ"),
+					slider("Max Z", 200000, -500000, 500000, 0, "VoidMaxZ"),
+				},
+			},
+			},
+			},
+		{
+			Name = "Translocate",
+			Left = {
+				{
+					Title = "Translocate",
+					Rows = {
+						flagged("TranslocateEnabled", toggle("Enabled", false, bindable("Toggle", "None"))),
+						caption("Select one or more axes"),
+						flagged("TranslocateX", toggle("X Axis", false)),
+						flagged("TranslocateY", toggle("Y Axis", true)),
+						flagged("TranslocateZ", toggle("Z Axis", false)),
+					},
+				},
+			},
+			Right = {
+				{
+					Title = "Movement",
+					Rows = {
+						slider("Speed (studs/s)", 10000, -50000, 50000, 0, "TranslocateSpeed"),
+						caption("Positive = +axis, negative = -axis"),
+						caption("Movement is applied continuously while enabled."),
+					},
+				},
+			},
+		},
+		{
+			Name = "Fake Position",
+			Left = {
+				{
+					Title = "Fake Position",
+					Rows = {
+						slider("Move Down (studs)", 1, 1, 7, 0, "FakePositionDown"),
+						flagged("FakePositionLoop", toggle("Enable", false)),
+						flagged("FakePositionRandomX", toggle("Random X Offset", true)),
+						slider("Min X", -5, -50, 50, 1, "FakePositionMinX"),
+						slider("Max X", 5, -50, 50, 1, "FakePositionMaxX"),
+						button("Teleport", function()
+							if fakePositionTeleport then
+								fakePositionTeleport()
+							end
+						end),
+					},
+				},
+			},
+			Right = {
+				{
+					Title = "Offset",
+					Rows = {
+						caption("Enable holds you at one fixed underground Y position."),
+						caption("Random X changes only your X position every frame, within Min X and Max X."),
+					},
+				},
+			},
+		},
+		},
+	},
+	{
+		Name = "Visuals",
+		Pages = {
+			{
+				Name = "Visuals",
+				Left = {
+					{
+						Title = "Lighting",
+						Rows = {
+							flagged("Ambient", toggle("Ambient", false, tinted(CFG.WHITE))),
+							flagged("ColorShift", toggle("Color Shift", false, tinted(CFG.WHITE, CFG.BLACK))),
+							flagged("BrightnessOn", toggle("Custom Brightness", false)),
+							slider("Brightness", 2, 0, 10, 1, "BrightnessValue"),
+							flagged("ClockOn", toggle("Custom Clock Time", false)),
+							slider("Clock Time", 14, 0, 24, 1, "ClockValue"),
+							flagged("NoShadows", toggle("No Shadows", false)),
+						},
+					},
+					{
+						Title = "Atmosphere",
+						Rows = {
+							flagged("Fog", toggle("Fog", false, tinted(CFG.GREY))),
+							slider("Fog Start", 0, 0, 1000, 0, "FogStart"),
+							slider("Fog End", 1000, 0, 5000, 0, "FogEnd"),
+							caption("Skybox"),
+							dropdown({ "Default", "Night", "Sunset", "Space" }, { "Default" }, false, "Skybox"),
+						},
+					},
+					{
+						Title = "Player Chams",
+						Rows = {
+							flagged("PlayerVisibleChams", toggle("Visible Chams", false, tinted(Color3.fromRGB(65, 255, 120)))),
+							flagged("PlayerInvisibleChams", toggle("Invisible Chams", false, tinted(Color3.fromRGB(255, 75, 95)))),
+							caption("Visible = line of sight"),
+							caption("Invisible = through walls when blocked"),
+						},
+					},
+				},
+				Right = {
+					{
+						Title = "Local Player",
+						Rows = {
+							flagged("SelfChams", toggle("Self Chams", false, tinted(CFG.CYAN, CFG.GREY))),
+							caption("Material"),
+							dropdown(CFG.MATERIALS, { "ForceField" }, false, "SelfMaterial"),
+							flagged("HideAccessories", toggle("Hide Accessories", false)),
+							flagged("Trail", toggle("Trail", false, tinted(CFG.CYAN))),
+						},
+					},
+					{
+						Title = "Camera",
+						Rows = {
+							flagged("FOVOn", toggle("Custom FOV", false)),
+							slider("Field Of View", 70, 30, 120, 0, "FOVValue"),
+							flagged("ThirdPerson", toggle("Third Person", false, bindable("Toggle", "None"))),
+							slider("Distance", 12, 2, 40, 0, "ThirdDistance"),
+							flagged("NoShake", toggle("No Camera Shake", false)),
+						},
+					},
+				},
+			},
+			{
+				Name = "ESP",
+				Left = {
+					{
+						Title = "ESP Features",
+						Rows = {
+							flagged("ESPEnabled", toggle("Enabled", false)),
+							flagged("ESPShowName", toggle("Name", false, tinted(CFG.WHITE))),
+							flagged("ESPShowBox", toggle("Box", false, tinted(CFG.WHITE))),
+							flagged("ESPShowTracer", toggle("Tracer", false, tinted(CFG.WHITE))),
+							flagged("ESPShowHealth", toggle("Health", false, tinted(CFG.GREEN, CFG.RED))),
+							flagged("ESPShowSkeletons", toggle("Skeletons", false, tinted(CFG.WHITE))),
+							flagged("ESPShowDistance", toggle("Distance", false)),
+						},
+					},
+				},
+				Right = {
+					{
+						Title = "Filters & Style",
+						Rows = {
+							flagged("ESPTeamcheck", toggle("Team check", false)),
+							flagged("ESPWallCheck", toggle("Wall check", false)),
+							caption("Tracer position"),
+							dropdown({ "Bottom", "Top", "Middle" }, { "Bottom" }, false, "ESPTracerPosition"),
+							caption("Box type"),
+							dropdown({ "2D", "Corner Box Esp" }, { "2D" }, false, "ESPBoxType"),
+							caption("Requires executor Drawing support"),
+						},
+					},
+				},
+			},
+		},
+	},
+	{
+		Name = "Misc",
+		Left = {
+			{
+				Title = "Miscellaneous",
+				Rows = {
+					flagged("UnlockAll", toggle("Unlock All", false)),
+				},
+			},
+		},
+		Right = {},
+	},
+	{
+		Name = "Settings",
+		Left = {
+			{
+				Title = "Menu",
+				Rows = {
+					menuKeyRow("Menu Key", "RightShift"),
+					button("Hide Menu", function()
+						setMenuVisible(false)
+					end),
+					button("Unload", function()
+						screen:Destroy()
+					end),
+				},
+			},
+			{
+				Title = "Position Display",
+				Rows = {
+                    flagged("PositionDisplay", toggle("Position Display", false)),
+					positionRow("Position: disabled"),
+					flagged("PositionDisplayX", toggle("Show X", true)),
+					flagged("PositionDisplayY", toggle("Show Y", true)),
+					flagged("PositionDisplayZ", toggle("Show Z", true)),
+				},
+			},
+		},
+		Right = {
+			{
+				Title = "Configuration",
+				Rows = {
+					configNameRow,
+					configListRow,
+					button("Refresh List", function() refreshConfigList() end),
+					button("Create", createConfig),
+					button("Save", saveConfigProfile),
+					button("Load", loadConfigProfile),
+					button("Delete", deleteConfigProfile),
+					statusRow("Ready"),
+				},
+			},
+		},
+	},
+}
+buildTabs(body, Menu, renderPage)
+refreshConfigList()
+
+--// ESP library controller ---------------------------------------------------
+-- Loaded once from the source supplied by the user. Kept in its own function
+-- scope so it does not add a large number of locals to the main script chunk.
+local espController = (function(flags)
+	local settings
+	local libraryUrl = "https://raw.githubusercontent.com/linemaster2/esp-library/main/library.lua"
+
+	local function replaceLiteral(source, oldText, newText)
+		local first, last = string.find(source, oldText, 1, true)
+		if not first then
+			error("ESP library source changed; expected section was not found")
+		end
+		return string.sub(source, 1, first - 1) .. newText .. string.sub(source, last + 1)
+	end
+
+	local function sync()
+		if not settings then return end
+		settings.Enabled = flags.ESPEnabled == true
+		settings.ShowName = flags.ESPShowName == true
+		settings.ShowBox = flags.ESPShowBox == true
+		settings.ShowTracer = flags.ESPShowTracer == true
+		settings.ShowHealth = flags.ESPShowHealth == true
+		settings.ShowSkeletons = flags.ESPShowSkeletons == true
+		settings.ShowDistance = flags.ESPShowDistance == true
+		settings.Teamcheck = flags.ESPTeamcheck == true
+		settings.WallCheck = flags.ESPWallCheck == true
+		settings.TracerPosition = flags.ESPTracerPosition or "Bottom"
+		settings.BoxType = flags.ESPBoxType or "2D"
+		settings.BoxColor = flags.ESPShowBox_c1 or Color3.new(1, 1, 1)
+		settings.NameColor = flags.ESPShowName_c1 or Color3.new(1, 1, 1)
+		settings.TracerColor = flags.ESPShowTracer_c1 or Color3.new(1, 1, 1)
+		settings.SkeletonsColor = flags.ESPShowSkeletons_c1 or Color3.new(1, 1, 1)
+		settings.HealthHighColor = flags.ESPShowHealth_c1 or Color3.new(0, 1, 0)
+		settings.HealthLowColor = flags.ESPShowHealth_c2 or Color3.new(1, 0, 0)
+	end
+
+	local function initialise()
+		if type(loadstring) ~= "function" then
+			error("loadstring is unavailable in this executor")
+		end
+		local source = game:HttpGet(libraryUrl)
+		if type(source) ~= "string" or #source < 1000 then
+			error("ESP library download was empty or invalid")
+		end
+
+		-- The upstream removeEsp iterates nested arrays as if they were Drawing
+		-- objects. Replace it with type-aware cleanup to avoid errors on leave.
+		local oldRemove = [[local function removeEsp(player)
+    local esp = cache[player]
+    if not esp then return end
+
+    for _, drawing in pairs(esp) do
+        drawing:Remove()
+    end
+
+    cache[player] = nil
+end]]
+		local newRemove = [[local function removeEsp(player)
+    local esp = cache[player]
+    if not esp then return end
+
+    for _, key in ipairs({"tracer", "boxOutline", "box", "name", "healthOutline", "health", "distance"}) do
+        local drawing = esp[key]
+        if drawing then pcall(function() drawing:Remove() end) end
+    end
+    for _, drawing in ipairs(esp.boxLines or {}) do
+        pcall(function() drawing:Remove() end)
+    end
+    for _, lineData in ipairs(esp.skeletonlines or {}) do
+        local drawing = type(lineData) == "table" and lineData[1] or nil
+        if drawing then pcall(function() drawing:Remove() end) end
+    end
+
+    cache[player] = nil
+end]]
+		source = replaceLiteral(source, oldRemove, newRemove)
+		local duplicateTracer = [[        tracer = create("Line", {
+            Thickness = ESP_SETTINGS.TracerThickness,
+            Color = ESP_SETTINGS.TracerColor,
+            Transparency = 0.5
+        }),
+]]
+		source = replaceLiteral(source, duplicateTracer, "")
+		local oldTracerUpdate = [[                            esp.tracer.Visible = true
+                            esp.tracer.From = Vector2.new(camera.ViewportSize.X / 2, tracerY)]]
+		local newTracerUpdate = [[                            esp.tracer.Visible = true
+                            esp.tracer.Color = ESP_SETTINGS.TracerColor
+                            esp.tracer.From = Vector2.new(camera.ViewportSize.X / 2, tracerY)]]
+		source = replaceLiteral(source, oldTracerUpdate, newTracerUpdate)
+
+		-- Capture the library's connections so the menu's Unload button can
+		-- disconnect them and remove its Drawing objects.
+		source = replaceLiteral(
+			source,
+			"Players.PlayerAdded:Connect(function(player)",
+			"local espPlayerAddedConnection = Players.PlayerAdded:Connect(function(player)"
+		)
+		source = replaceLiteral(
+			source,
+			"Players.PlayerRemoving:Connect(function(player)",
+			"local espPlayerRemovingConnection = Players.PlayerRemoving:Connect(function(player)"
+		)
+		source = replaceLiteral(
+			source,
+			"RunService.RenderStepped:Connect(updateEsp)",
+			"local espRenderConnection = RunService.RenderStepped:Connect(updateEsp)"
+		)
+		local cleanupAndReturn = [[ESP_SETTINGS.Cleanup = function()
+    if espRenderConnection then espRenderConnection:Disconnect() end
+    if espPlayerAddedConnection then espPlayerAddedConnection:Disconnect() end
+    if espPlayerRemovingConnection then espPlayerRemovingConnection:Disconnect() end
+    local leaving = {}
+    for player in pairs(cache) do
+        leaving[#leaving + 1] = player
+    end
+    for _, player in ipairs(leaving) do
+        removeEsp(player)
+    end
+end
+return ESP_SETTINGS]]
+		source = replaceLiteral(source, "return ESP_SETTINGS", cleanupAndReturn)
+
+		local chunk, compileError = loadstring(source)
+		if type(chunk) ~= "function" then
+			error("ESP library compile failed: " .. tostring(compileError))
+		end
+		local result = chunk()
+		if type(result) ~= "table" then
+			error("ESP library did not return its settings table")
+		end
+		settings = result
+		sync()
+	end
+
+	local ok, err = pcall(initialise)
+	if not ok then
+		warn("[KiciaHook ESP] Could not start ESP: " .. tostring(err))
+	end
+
+	return {
+		Sync = sync,
+		Destroy = function()
+			if not settings then return end
+			settings.Enabled = false
+			if type(settings.Cleanup) == "function" then
+				pcall(settings.Cleanup)
+			end
+			settings = nil
+		end,
+	}
+end)(Flags)
+
+-- Player chams controller. Visible chams use occluded depth; invisible chams
+-- are only enabled when a raycast from the camera to the target is blocked.
+-- Kept in a separate function scope to avoid increasing the main chunk's local count.
+local playerChamsController = (function(players, localPlayer, workspaceService, flags)
+	local tracked = {}
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.IgnoreWater = true
+
+	local function destroyHighlight(highlight)
+		if highlight then
+			pcall(function() highlight:Destroy() end)
+		end
+	end
+
+	local function clearPlayer(player)
+		local record = tracked[player]
+		if not record then return end
+		destroyHighlight(record.Visible)
+		destroyHighlight(record.Invisible)
+		tracked[player] = nil
+	end
+
+	local function makeHighlight(character, name, depthMode)
+		local highlight = Instance.new("Highlight")
+		highlight.Name = name
+		highlight.DepthMode = depthMode
+		highlight.FillTransparency = 0.28
+		highlight.OutlineTransparency = 0.05
+		highlight.Enabled = true
+		highlight.Parent = character
+		return highlight
+	end
+
+	local function targetIsVisible(character)
+		local camera = workspaceService.CurrentCamera
+		if not camera then return true end
+
+		local targets = {}
+		for _, partName in ipairs({ "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso" }) do
+			local part = character:FindFirstChild(partName)
+			if part and part:IsA("BasePart") then
+				targets[#targets + 1] = part
+			end
+		end
+		if #targets == 0 then return true end
+
+		local exclusions = { character }
+		local localCharacter = localPlayer.Character
+		if localCharacter then exclusions[#exclusions + 1] = localCharacter end
+		rayParams.FilterDescendantsInstances = exclusions
+		local origin = camera.CFrame.Position
+		for _, target in ipairs(targets) do
+			local direction = target.Position - origin
+			if direction.Magnitude > 0.01 then
+				local ok, hit = pcall(function()
+					return workspaceService:Raycast(origin, direction, rayParams)
+				end)
+				-- If any central body point is clear, treat the character as visible.
+				if not ok or hit == nil then return true end
+			end
+		end
+		return false
+	end
+
+	local function sync()
+		local visibleEnabled = flags.PlayerVisibleChams == true
+		local invisibleEnabled = flags.PlayerInvisibleChams == true
+		if not visibleEnabled and not invisibleEnabled then
+			local stalePlayers = {}
+			for player in pairs(tracked) do stalePlayers[#stalePlayers + 1] = player end
+			for _, player in ipairs(stalePlayers) do clearPlayer(player) end
+			return
+		end
+
+		for _, player in ipairs(players:GetPlayers()) do
+			if player ~= localPlayer then
+				local character = player.Character
+				if not character or not character.Parent then
+					clearPlayer(player)
+				else
+					local record = tracked[player]
+					if not record or record.Character ~= character then
+						clearPlayer(player)
+						record = { Character = character }
+						tracked[player] = record
+					end
+
+					if visibleEnabled then
+						if not record.Visible or record.Visible.Parent ~= character then
+							destroyHighlight(record.Visible)
+							record.Visible = makeHighlight(character, "KiciaVisibleChams", Enum.HighlightDepthMode.Occluded)
+						end
+						record.Visible.FillColor = flags.PlayerVisibleChams_c1 or Color3.fromRGB(65, 255, 120)
+						record.Visible.OutlineColor = flags.PlayerVisibleChams_c1 or Color3.fromRGB(65, 255, 120)
+						record.Visible.Enabled = true
+					elseif record.Visible then
+						destroyHighlight(record.Visible)
+						record.Visible = nil
+					end
+
+					if invisibleEnabled then
+						if not record.Invisible or record.Invisible.Parent ~= character then
+							destroyHighlight(record.Invisible)
+							record.Invisible = makeHighlight(character, "KiciaInvisibleChams", Enum.HighlightDepthMode.AlwaysOnTop)
+						end
+						record.Invisible.FillColor = flags.PlayerInvisibleChams_c1 or Color3.fromRGB(255, 75, 95)
+						record.Invisible.OutlineColor = flags.PlayerInvisibleChams_c1 or Color3.fromRGB(255, 75, 95)
+						record.Invisible.Enabled = not targetIsVisible(character)
+					elseif record.Invisible then
+						destroyHighlight(record.Invisible)
+						record.Invisible = nil
+					end
+				end
+			end
+		end
+
+		for player in pairs(tracked) do
+			if player.Parent ~= players then clearPlayer(player) end
+		end
+	end
+
+	local function destroy()
+		local stalePlayers = {}
+		for player in pairs(tracked) do stalePlayers[#stalePlayers + 1] = player end
+		for _, player in ipairs(stalePlayers) do clearPlayer(player) end
+	end
+
+	return { Sync = sync, Destroy = destroy }
+end)(Players, localPlayer, Workspace, Flags)
+
+--// Feature runtime ---------------------------------------------------------
+
+-- A feature is on when its toggle is on and its keybind (if any) allows it
+local function isActive(flag)
+	if not Flags[flag] then
+		return false
+	end
+	local bind = Flags[flag .. "_bind"]
+	if not bind or bind.Key == "None" or bind.Mode == "Always" then
+		return true
+	end
+	if bind.Mode == "Hold" then
+		return keyDown[bind.Key] == true
+	end
+	return bind.Toggled
+end
+
+-- Property overrides that remember the original values so they can be undone
+local features = {}
+local made = {}
+local function newOverrides()
+	local saved = setmetatable({}, { __mode = "k" })
+	local group = { Active = false }
+	function group.set(instance, property, value)
+		local record = saved[instance]
+		if not record then
+			record = {}
+			saved[instance] = record
+		end
+		if record[property] == nil then
+			record[property] = instance[property]
+		end
+		if instance[property] ~= value then
+			instance[property] = value
+		end
+	end
+	function group.clear()
+		for instance, record in pairs(saved) do
+			for property, value in pairs(record) do
+				pcall(function()
+					instance[property] = value
+				end)
+			end
+		end
+		table.clear(saved)
+		group.Active = false
+	end
+	return group
+end
+local function feature(key, on, apply)
+	local group = features[key]
+	if not group then
+		group = newOverrides()
+		features[key] = group
+	end
+	if on then
+		group.Active = true
+		apply(group.set)
+	elseif group.Active then
+		group.clear()
+	end
+end
+local function maintain(key, on, parent, build)
+	local instance = made[key]
+	if on and parent then
+		if not instance or instance.Parent ~= parent then
+			if instance then
+				instance:Destroy()
+			end
+			instance = build(parent)
+			made[key] = instance
+		end
+		return instance
+	elseif instance then
+		instance:Destroy()
+		made[key] = nil
+	end
+	return nil
+end
+
+-- Works in any game: finds the character's root part however it is built
+local function getRoot()
+	local character = localPlayer.Character
+	if not character then
+		return nil
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = humanoid and humanoid.RootPart
+	if not root then
+		root = character.PrimaryPart
+	end
+	if not root then
+		root = character:FindFirstChild("HumanoidRootPart")
+			or character:FindFirstChild("Torso")
+			or character:FindFirstChild("UpperTorso")
+			or character:FindFirstChildWhichIsA("BasePart")
+	end
+	return root
+end
+
+-- Capture the starting position once when Enable is switched on.
+-- Y and Z remain fixed relative to that starting position; only X is randomized.
+local fakePositionOrigin
+local fakePositionCharacter
+local fakePositionWasEnabled = false
+
+local function getFakePositionTarget()
+	if not fakePositionOrigin then return nil end
+	local distanceDown = math.clamp(tonumber(Flags.FakePositionDown) or 1, 1, 7)
+	local offsetX = 0
+	if Flags.FakePositionRandomX then
+		local minX = tonumber(Flags.FakePositionMinX) or -5
+		local maxX = tonumber(Flags.FakePositionMaxX) or 5
+		if minX > maxX then minX, maxX = maxX, minX end
+		offsetX = minX + math.random() * (maxX - minX)
+	end
+	local origin = fakePositionOrigin.Position
+	local destination = Vector3.new(origin.X + offsetX, origin.Y - distanceDown, origin.Z)
+	return CFrame.new(destination) * fakePositionOrigin.Rotation
+end
+
+fakePositionTeleport = function()
+	local character = localPlayer.Character
+	local root = getRoot()
+	if not character or not root or root.Anchored then return end
+	fakePositionOrigin = root.CFrame
+	fakePositionCharacter = character
+	local target = getFakePositionTarget()
+	if target then
+		root.CFrame = target
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+local originalCollision = {}
+local fakePositionParts = {}
+local fakePositionCollisionCharacter
+local fakePositionDescendantConnection
+
+local function applyFakeCollision(part)
+	if not part:IsA("BasePart") then
+		return
+	end
+	if originalCollision[part] == nil then
+		originalCollision[part] = part.CanCollide
+		table.insert(fakePositionParts, part)
+	end
+	if part.CanCollide then
+		part.CanCollide = false
+	end
+end
+
+local function setFakeCollision(enabled, character)
+	if enabled then
+		if not character or fakePositionCollisionCharacter == character then
+			return
+		end
+		setFakeCollision(false)
+		fakePositionCollisionCharacter = character
+		for _, descendant in ipairs(character:GetDescendants()) do
+			applyFakeCollision(descendant)
+		end
+		fakePositionDescendantConnection = character.DescendantAdded:Connect(applyFakeCollision)
+		return
+	end
+
+	if fakePositionDescendantConnection then
+		fakePositionDescendantConnection:Disconnect()
+		fakePositionDescendantConnection = nil
+	end
+	for _, part in ipairs(fakePositionParts) do
+		local canCollide = originalCollision[part]
+		if canCollide ~= nil and part.Parent then
+			pcall(function()
+				part.CanCollide = canCollide
+			end)
+		end
+		originalCollision[part] = nil
+	end
+	table.clear(fakePositionParts)
+	fakePositionCollisionCharacter = nil
+end
+
+local function fakePositionStep(_dt)
+	local character = localPlayer.Character
+	local enabled = Flags.FakePositionLoop == true
+	if enabled and character then
+		local root = getRoot()
+		if root and not root.Anchored then
+			if not fakePositionWasEnabled or fakePositionCharacter ~= character or not fakePositionOrigin then
+				fakePositionTeleport()
+			end
+			if fakePositionCharacter == character and fakePositionOrigin then
+				local target = getFakePositionTarget()
+				if target then
+					root.CFrame = target
+					root.AssemblyLinearVelocity = Vector3.zero
+					root.AssemblyAngularVelocity = Vector3.zero
+				end
+			end
+		end
+		setFakeCollision(true, character)
+	else
+		setFakeCollision(false)
+		fakePositionOrigin = nil
+		fakePositionCharacter = nil
+	end
+	fakePositionWasEnabled = enabled
+end
+
+-- Void: you actually travel. A random target point is picked inside the X/Y/Z
+-- ranges and your character is moved toward it at the chosen speed, no
+-- teleporting. On arrival (after the optional wait) a new random target and,
+-- if Random Speed is on, a new random speed are picked.
+local voidTarget
+local voidSpeed = 0
+local voidWaitUntil = 0
+local voidOrigin
+local voidWasOn = false
+local function randomBetween(minFlag, maxFlag)
+	local low = Flags[minFlag]
+	local high = Flags[maxFlag]
+	if low > high then
+		low, high = high, low
+	end
+	return low + math.random() * (high - low)
+end
+local function pickSpeed()
+	if Flags.VoidRandomSpeed then
+		return randomBetween("VoidSpeedMin", "VoidSpeedMax")
+	end
+	return Flags.VoidSpeed
+end
+local function pickTarget()
+	return Vector3.new(
+		randomBetween("VoidMinX", "VoidMaxX"),
+		randomBetween("VoidMinY", "VoidMaxY"),
+		randomBetween("VoidMinZ", "VoidMaxZ")
+	)
+end
+local function stopVoid()
+	if voidWasOn then
+		voidWasOn = false
+		local root = getRoot()
+		if root and voidOrigin and Flags.VoidReturn then
+			root.CFrame = voidOrigin
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+	end
+	voidTarget = nil
+	voidOrigin = nil
+end
+local function voidStep(dt)
+	if not isActive("VoidEnabled") then
+		stopVoid()
+		return
+	end
+	local root = getRoot()
+	if not root or root.Anchored then
+		return
+	end
+	if not voidWasOn then
+		voidWasOn = true
+		voidOrigin = root.CFrame
+		voidTarget = nil
+		voidWaitUntil = 0
+	end
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	local now = os.clock()
+	if now < voidWaitUntil then
+		return
+	end
+	if not voidTarget then
+		voidTarget = pickTarget()
+		voidSpeed = pickSpeed()
+	end
+	local position = root.Position
+	local offset = voidTarget - position
+	local distance = offset.Magnitude
+	local step = voidSpeed * dt
+	local newPosition
+	if distance <= step or distance < 0.01 then
+		newPosition = voidTarget
+		voidTarget = nil
+		voidWaitUntil = now + Flags.VoidWait / 1000
+	else
+		newPosition = position + offset.Unit * step
+	end
+	root.CFrame = CFrame.new(newPosition) * root.CFrame.Rotation
+end
+
+-- Translocate: continuously move along the selected world axes at the configured speed.
+local function translocateStep(dt)
+	if not isActive("TranslocateEnabled") then
+		return
+	end
+	local root = getRoot()
+	if not root or root.Anchored then
+		return
+	end
+	local direction = Vector3.new(
+		Flags.TranslocateX and 1 or 0,
+		Flags.TranslocateY and 1 or 0,
+		Flags.TranslocateZ and 1 or 0
+	)
+	if direction.Magnitude == 0 then
+		return
+	end
+	local speed = Flags.TranslocateSpeed or 0
+	local displacement = direction.Unit * speed * dt
+	root.CFrame = root.CFrame + displacement
+end
+
+--// Unlock All ---------------------------------------------------------------
+-- Isolated in its own function so this large feature does not exhaust the
+-- main LocalScript chunk's 200-local register limit.
+local function createUnlockAllController(Flags, localPlayer)
+	-- This is a client-side cosmetic preview/ownership spoof. It does not grant
+	-- cosmetics on the game server or add them permanently to the account.
+	local unlockAllEnabled = false
+	local unlockAllRequested = false
+	local unlockAllNamecallHooked = false
+	local unlockAllNamecallOriginal
+	local unlockAllDeps = {}
+	local unlockAllOriginals = {}
+	local unlockAllEquipped = {}
+	local unlockAllFavorites = {}
+	local unlockAllConfigLoaded = false
+	local unlockAllSaveLock = false
+	local unlockAllBuildingWeapon
+	local unlockAllLastWeapon
+
+	local function unlockAllRestore()
+		local deps = unlockAllDeps
+		local originals = unlockAllOriginals
+
+		if deps.cosmeticLibrary and originals.cosmeticMethods then
+			for name, original in pairs(originals.cosmeticMethods) do
+				deps.cosmeticLibrary[name] = original
+			end
+		end
+		if deps.dataController and originals.dataGet then
+			deps.dataController.Get = originals.dataGet
+		end
+		if deps.dataController and originals.weaponGet then
+			deps.dataController.GetWeaponData = originals.weaponGet
+		end
+		if deps.clientItem and originals.createViewModel then
+			deps.clientItem._CreateViewModel = originals.createViewModel
+		end
+		if deps.clientViewModel and originals.viewModelNew then
+			deps.clientViewModel.new = originals.viewModelNew
+		end
+
+		unlockAllEnabled = false
+		unlockAllOriginals = {}
+		unlockAllDeps = {}
+	end
+
+	local function enableUnlockAll()
+		if unlockAllEnabled then
+			return true
+		end
+
+		local playerScripts = localPlayer:WaitForChild("PlayerScripts")
+		local controllers = playerScripts:WaitForChild("Controllers", 10)
+		local replicatedModules = game:GetService("ReplicatedStorage"):WaitForChild("Modules", 10)
+		if not controllers or not replicatedModules then
+			error("Required player or replicated modules were not found")
+		end
+
+		local enumLibrary = require(replicatedModules:WaitForChild("EnumLibrary", 10))
+		pcall(function()
+			enumLibrary:WaitForEnumBuilder()
+		end)
+		local cosmeticLibrary = require(replicatedModules:WaitForChild("CosmeticLibrary", 10))
+		local dataController = require(controllers:WaitForChild("PlayerDataController", 10))
+
+		local fighterController
+		pcall(function()
+			fighterController = require(controllers:WaitForChild("FighterController", 10))
+		end)
+
+		local clientItem
+		local clientViewModel
+		pcall(function()
+			local modules = playerScripts:WaitForChild("Modules", 10)
+			local classes = modules and modules:WaitForChild("ClientReplicatedClasses", 10)
+			local clientFighter = classes and classes:WaitForChild("ClientFighter", 10)
+			local clientItemModule = clientFighter and clientFighter:WaitForChild("ClientItem", 10)
+			if clientItemModule then
+				clientItem = require(clientItemModule)
+				local viewModelModule = clientItemModule:FindFirstChild("ClientViewModel")
+				if viewModelModule then
+					clientViewModel = require(viewModelModule)
+				end
+			end
+		end)
+
+		local replicatedClass
+		pcall(function()
+			replicatedClass = require(replicatedModules:WaitForChild("ReplicatedClass", 10))
+		end)
+
+		local remotes = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
+		local dataRemotes = remotes and remotes:FindFirstChild("Data")
+		local replicationRemotes = remotes and remotes:FindFirstChild("Replication")
+		local fighterRemotes = replicationRemotes and replicationRemotes:FindFirstChild("Fighter")
+
+		unlockAllDeps = {
+			enumLibrary = enumLibrary,
+			cosmeticLibrary = cosmeticLibrary,
+			dataController = dataController,
+			fighterController = fighterController,
+			clientItem = clientItem,
+			clientViewModel = clientViewModel,
+			replicatedClass = replicatedClass,
+			equipRemote = dataRemotes and dataRemotes:FindFirstChild("EquipCosmetic"),
+			favoriteRemote = dataRemotes and dataRemotes:FindFirstChild("FavoriteCosmetic"),
+			useItemRemote = fighterRemotes and fighterRemotes:FindFirstChild("UseItem"),
+		}
+
+		unlockAllOriginals = {
+			cosmeticMethods = {
+				OwnsCosmeticNormally = cosmeticLibrary.OwnsCosmeticNormally,
+				OwnsCosmeticUniversally = cosmeticLibrary.OwnsCosmeticUniversally,
+				OwnsCosmeticForWeapon = cosmeticLibrary.OwnsCosmeticForWeapon,
+				OwnsCosmetic = cosmeticLibrary.OwnsCosmetic,
+			},
+			dataGet = dataController.Get,
+			weaponGet = dataController.GetWeaponData,
+			createViewModel = clientItem and clientItem._CreateViewModel,
+			viewModelNew = clientViewModel and clientViewModel.new,
+		}
+
+		local function makeCosmetic(name, cosmeticType, options)
+			local base = cosmeticLibrary.Cosmetics[name]
+			if not base then
+				return nil
+			end
+			local data = {}
+			for key, value in pairs(base) do
+				data[key] = value
+			end
+			data.Name = name
+			data.Type = data.Type or cosmeticType
+			data.Seed = data.Seed or math.random(1, 1000000)
+			if enumLibrary then
+				local ok, enumId = pcall(enumLibrary.ToEnum, enumLibrary, name)
+				if ok and enumId then
+					data.Enum = enumId
+					data.ObjectID = data.ObjectID or enumId
+				end
+			end
+			if options then
+				if options.inverted ~= nil then data.Inverted = options.inverted end
+				if options.favoritesOnly ~= nil then data.OnlyUseFavorites = options.favoritesOnly end
+			end
+			return data
+		end
+
+		local function stripForSave()
+			local output = {}
+			for weaponName, cosmetics in pairs(unlockAllEquipped) do
+				output[weaponName] = {}
+				for cosmeticType, cosmeticData in pairs(cosmetics) do
+					if cosmeticData and cosmeticData.Name then
+						output[weaponName][cosmeticType] = {
+							Name = cosmeticData.Name,
+							Inverted = cosmeticData.Inverted,
+							OnlyUseFavorites = cosmeticData.OnlyUseFavorites,
+						}
+					end
+				end
+			end
+			return { equipped = output, favorites = unlockAllFavorites }
+		end
+
+		local function loadConfig()
+			if unlockAllConfigLoaded or type(isfile) ~= "function" or type(readfile) ~= "function" then
+				unlockAllConfigLoaded = true
+				return
+			end
+			unlockAllConfigLoaded = true
+			local configFile = "rivals_unlocker_config.json"
+			local okExists, exists = pcall(isfile, configFile)
+			if not okExists or not exists then return end
+			local okRead, raw = pcall(readfile, configFile)
+			if not okRead or type(raw) ~= "string" or raw == "" then return end
+			local okDecode, decoded = pcall(function()
+				return game:GetService("HttpService"):JSONDecode(raw)
+			end)
+			if not okDecode or type(decoded) ~= "table" then return end
+
+			if type(decoded.favorites) == "table" then
+				unlockAllFavorites = decoded.favorites
+			end
+			if type(decoded.equipped) == "table" then
+				unlockAllEquipped = {}
+				for weaponName, cosmetics in pairs(decoded.equipped) do
+					if type(cosmetics) == "table" then
+						unlockAllEquipped[weaponName] = {}
+						for cosmeticType, savedData in pairs(cosmetics) do
+							if type(savedData) == "table" and savedData.Name
+								and cosmeticLibrary.Cosmetics[savedData.Name] then
+								local cloned = makeCosmetic(savedData.Name, cosmeticType, {
+									inverted = savedData.Inverted,
+									favoritesOnly = savedData.OnlyUseFavorites,
+								})
+								if cloned then
+									unlockAllEquipped[weaponName][cosmeticType] = cloned
+								end
+							end
+						end
+						if not next(unlockAllEquipped[weaponName]) then
+							unlockAllEquipped[weaponName] = nil
+						end
+					end
+				end
+			end
+		end
+
+		local function saveConfig()
+			if type(writefile) ~= "function" or unlockAllSaveLock then return end
+			unlockAllSaveLock = true
+			task.spawn(function()
+				task.wait(1)
+				local okEncode, encoded = pcall(function()
+					return game:GetService("HttpService"):JSONEncode(stripForSave())
+				end)
+				if okEncode then
+					pcall(writefile, "rivals_unlocker_config.json", encoded)
+				end
+				unlockAllSaveLock = false
+			end)
+		end
+
+		loadConfig()
+
+		local cosmeticTypes = { Skin = true, Wrap = true, Charm = true, Dance = true, Emote = true }
+		local function isCosmeticType(cosmetic)
+			return cosmetic ~= nil and cosmeticTypes[cosmetic.Type] == true
+		end
+
+		cosmeticLibrary.OwnsCosmeticNormally = function(self, inventory, name, weapon)
+			local cosmetic = cosmeticLibrary.Cosmetics[name]
+			return cosmetic ~= nil and cosmetic.Type == "Skin"
+		end
+		cosmeticLibrary.OwnsCosmeticUniversally = function(self, inventory, name, weapon)
+			local cosmetic = cosmeticLibrary.Cosmetics[name]
+			return cosmetic ~= nil and cosmetic.Type == "Skin"
+		end
+		cosmeticLibrary.OwnsCosmeticForWeapon = function(self, inventory, name, weapon)
+			local cosmetic = cosmeticLibrary.Cosmetics[name]
+			return cosmetic ~= nil and cosmetic.Type == "Skin"
+		end
+		cosmeticLibrary.OwnsCosmetic = function(self, inventory, name, weapon)
+			if type(name) == "string" and (name:find("MISSING_", 1, true) or name == "Bubble Gun") then
+				return unlockAllOriginals.cosmeticMethods.OwnsCosmetic(self, inventory, name, weapon)
+			end
+			local cosmetic = cosmeticLibrary.Cosmetics[name]
+			if isCosmeticType(cosmetic) then
+				return true
+			end
+			local original = unlockAllOriginals.cosmeticMethods.OwnsCosmetic
+			return original and original(self, inventory, name, weapon) or false
+		end
+
+		dataController.Get = function(self, key)
+			local value = unlockAllOriginals.dataGet(self, key)
+			if key == "CosmeticInventory" then
+				local proxy = {}
+				if type(value) == "table" then
+					for name, item in pairs(value) do
+						local cosmetic = cosmeticLibrary.Cosmetics[name]
+						if isCosmeticType(cosmetic) then
+							proxy[name] = item
+						end
+					end
+				end
+				return setmetatable(proxy, {
+					__index = function(_, name)
+						local cosmetic = cosmeticLibrary.Cosmetics[name]
+						if isCosmeticType(cosmetic) then return true end
+						return nil
+					end,
+				})
+			end
+			if key == "FavoritedCosmetics" then
+				local result = type(value) == "table" and table.clone(value) or {}
+				for weaponName, favorites in pairs(unlockAllFavorites) do
+					result[weaponName] = result[weaponName] or {}
+					for name, isFavorite in pairs(favorites) do
+						local cosmetic = cosmeticLibrary.Cosmetics[name]
+						if isCosmeticType(cosmetic) then
+							result[weaponName][name] = isFavorite
+						end
+					end
+				end
+				return result
+			end
+			return value
+		end
+
+		dataController.GetWeaponData = function(self, weaponName)
+			local data = unlockAllOriginals.weaponGet(self, weaponName)
+			if not data then return nil end
+			local merged = {}
+			for key, value in pairs(data) do merged[key] = value end
+			merged.Name = weaponName
+			if unlockAllEquipped[weaponName] then
+				for cosmeticType, cosmeticData in pairs(unlockAllEquipped[weaponName]) do
+					merged[cosmeticType] = cosmeticData
+				end
+			end
+			return merged
+		end
+
+		if clientItem and type(clientItem._CreateViewModel) == "function" then
+			clientItem._CreateViewModel = function(self, viewModelReference)
+				local weaponName = self.Name
+				local weaponPlayer = self.ClientFighter and self.ClientFighter.Player
+				unlockAllBuildingWeapon = weaponPlayer == localPlayer and weaponName or nil
+				if weaponPlayer == localPlayer and unlockAllEquipped[weaponName] then
+					local dataKey = self:ToEnum("Data")
+					if viewModelReference[dataKey] then
+						local selected = unlockAllEquipped[weaponName]
+						if selected.Skin then
+							viewModelReference[dataKey][self:ToEnum("Skin")] = selected.Skin
+							viewModelReference[dataKey][self:ToEnum("Name")] = selected.Skin.Name
+						end
+						if selected.Charm then viewModelReference[dataKey][self:ToEnum("Charm")] = selected.Charm end
+						if selected.Wrap then viewModelReference[dataKey][self:ToEnum("Wrap")] = selected.Wrap end
+					elseif viewModelReference.Data then
+						local selected = unlockAllEquipped[weaponName]
+						if selected.Skin then viewModelReference.Data.Skin = selected.Skin; viewModelReference.Data.Name = selected.Skin.Name end
+						if selected.Charm then viewModelReference.Data.Charm = selected.Charm end
+						if selected.Wrap then viewModelReference.Data.Wrap = selected.Wrap end
+					end
+				end
+				local result = table.pack(pcall(unlockAllOriginals.createViewModel, self, viewModelReference))
+				unlockAllBuildingWeapon = nil
+				if not result[1] then error(result[2]) end
+				return table.unpack(result, 2, result.n)
+			end
+		end
+
+		if clientViewModel and type(clientViewModel.new) == "function" and replicatedClass then
+			clientViewModel.new = function(repData, clientItemObject)
+				local weaponPlayer = clientItemObject.ClientFighter and clientItemObject.ClientFighter.Player
+				local weaponName = unlockAllBuildingWeapon or clientItemObject.Name
+				if weaponPlayer == localPlayer and unlockAllEquipped[weaponName] then
+					local dataKey = replicatedClass:ToEnum("Data")
+					repData[dataKey] = repData[dataKey] or {}
+					local selected = unlockAllEquipped[weaponName]
+					if selected.Skin then repData[dataKey][replicatedClass:ToEnum("Skin")] = selected.Skin end
+					if selected.Charm then repData[dataKey][replicatedClass:ToEnum("Charm")] = selected.Charm end
+					if selected.Wrap then repData[dataKey][replicatedClass:ToEnum("Wrap")] = selected.Wrap end
+				end
+				return unlockAllOriginals.viewModelNew(repData, clientItemObject)
+			end
+		end
+
+		-- hookmetamethod cannot be unhooked by most executors. The installed wrapper
+		-- stays dormant while Unlock All is off, then can be reused if turned on again.
+		if not unlockAllNamecallHooked and type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+			local hookOk, hookError = pcall(function()
+				local originalNamecall
+				originalNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+					if not unlockAllEnabled then
+						return originalNamecall(self, ...)
+					end
+					local methodOk, methodName = pcall(getnamecallmethod)
+					if not methodOk or methodName ~= "FireServer" then
+						return originalNamecall(self, ...)
+					end
+
+					local args = table.pack(...)
+					local equipRemote = unlockAllDeps.equipRemote
+					local favoriteRemote = unlockAllDeps.favoriteRemote
+					local useItemRemote = unlockAllDeps.useItemRemote
+					local dataController = unlockAllDeps.dataController
+					local cosmeticLibrary = unlockAllDeps.cosmeticLibrary
+
+					if useItemRemote and self == useItemRemote and unlockAllDeps.fighterController then
+						pcall(function()
+							local fighter = unlockAllDeps.fighterController:GetFighter(localPlayer)
+							if fighter and fighter.Items then
+								for _, item in pairs(fighter.Items) do
+									if item:Get("ObjectID") == args[1] then
+										unlockAllLastWeapon = item.Name
+										break
+									end
+								end
+							end
+						end)
+					end
+
+					if equipRemote and self == equipRemote then
+						local weaponName, cosmeticType, cosmeticName = args[1], args[2], args[3]
+						local options = args[4] or {}
+						if cosmeticName and cosmeticName ~= "None" and cosmeticName ~= "" then
+							local inventory = dataController:Get("CosmeticInventory")
+							if inventory and rawget(inventory, cosmeticName) then
+								return originalNamecall(self, table.unpack(args, 1, args.n))
+							end
+						end
+						unlockAllEquipped[weaponName] = unlockAllEquipped[weaponName] or {}
+						if not cosmeticName or cosmeticName == "None" or cosmeticName == "" then
+							unlockAllEquipped[weaponName][cosmeticType] = nil
+							if not next(unlockAllEquipped[weaponName]) then
+								unlockAllEquipped[weaponName] = nil
+							end
+						else
+							local cloned = makeCosmetic(cosmeticName, cosmeticType, {
+								inverted = options.IsInverted,
+								favoritesOnly = options.OnlyUseFavorites,
+							})
+							if cloned then
+								unlockAllEquipped[weaponName][cosmeticType] = cloned
+							end
+						end
+						task.defer(function()
+							pcall(function() dataController.CurrentData:Replicate("WeaponInventory") end)
+						end)
+						saveConfig()
+						return
+					end
+
+					if favoriteRemote and self == favoriteRemote then
+						local cosmetic = cosmeticLibrary.Cosmetics[args[2]]
+						if cosmetic then
+							unlockAllFavorites[args[1]] = unlockAllFavorites[args[1]] or {}
+							unlockAllFavorites[args[1]][args[2]] = args[3] or nil
+							task.spawn(function()
+								pcall(function() dataController.CurrentData:Replicate("FavoritedCosmetics") end)
+							end)
+							saveConfig()
+						end
+						return
+					end
+					return originalNamecall(self, table.unpack(args, 1, args.n))
+				end)
+				unlockAllNamecallOriginal = originalNamecall
+				unlockAllNamecallHooked = true
+			end)
+			if not hookOk then
+				warn("[KiciaHook] Unlock All remote interception unavailable: " .. tostring(hookError))
+			end
+		end
+		if not unlockAllNamecallHooked then
+			warn("[KiciaHook] This executor lacks the namecall hook APIs required for cosmetic equip interception.")
+		end
+
+		unlockAllEnabled = true
+		return true
+	end
+
+	local function disableUnlockAll()
+		if unlockAllEnabled or next(unlockAllOriginals) ~= nil then
+			unlockAllRestore()
+		else
+			unlockAllEnabled = false
+		end
+	end
+
+	local function syncUnlockAll()
+		local requested = Flags.UnlockAll == true
+		if requested == unlockAllRequested then
+			return
+		end
+		unlockAllRequested = requested
+		if requested then
+			local ok, result = pcall(enableUnlockAll)
+			if not ok or result ~= true then
+				disableUnlockAll()
+				warn("[KiciaHook] Unlock All could not start: " .. tostring(result))
+			end
+		else
+			disableUnlockAll()
+		end
+	end
+
+		return { Sync = syncUnlockAll, Disable = disableUnlockAll }
+end
+
+local unlockAllController = createUnlockAllController(Flags, localPlayer)
+
+-- Lighting and character visuals do not need to be rescanned every rendered frame.
+-- Camera changes stay frame-based so the camera does not visibly stutter.
+-- Performance mode is permanently enabled: non-camera visual work is throttled
+-- to roughly 6-7 updates per second, while camera updates remain frame-by-frame.
+local visualUpdateElapsed = 0
+local visualUpdateInterval = 0.15
+
+local function visualStep(dt)
+	dt = dt or 0
+
+	visualUpdateElapsed += dt
+	local updateVisuals = visualUpdateElapsed >= visualUpdateInterval
+	if updateVisuals then
+		visualUpdateElapsed %= visualUpdateInterval
+		if espController then espController.Sync() end
+		if playerChamsController then playerChamsController.Sync() end
+
+		-- World lighting
+		feature("Ambient", isActive("Ambient"), function(set)
+			set(Lighting, "Ambient", Flags.Ambient_c1)
+			set(Lighting, "OutdoorAmbient", Flags.Ambient_c1)
+		end)
+		feature("ColorShift", isActive("ColorShift"), function(set)
+			set(Lighting, "ColorShift_Top", Flags.ColorShift_c1)
+			set(Lighting, "ColorShift_Bottom", Flags.ColorShift_c2)
+		end)
+		feature("Brightness", isActive("BrightnessOn"), function(set)
+			set(Lighting, "Brightness", Flags.BrightnessValue)
+		end)
+		feature("Shadows", isActive("NoShadows"), function(set)
+			set(Lighting, "GlobalShadows", false)
+		end)
+		feature("Fog", isActive("Fog"), function(set)
+			set(Lighting, "FogColor", Flags.Fog_c1)
+			set(Lighting, "FogStart", Flags.FogStart)
+			set(Lighting, "FogEnd", Flags.FogEnd)
+		end)
+
+		local skyboxOn = Flags.Skybox ~= nil and Flags.Skybox ~= "Default"
+		feature("Skybox", skyboxOn, function(set)
+			local preset = Flags.Skybox
+			set(Lighting, "ClockTime", preset == "Sunset" and 18.3 or 0)
+			local sky = Lighting:FindFirstChildOfClass("Sky")
+			if not sky then
+				sky = Instance.new("Sky")
+				sky.Name = "KiciaSky"
+				sky.Parent = Lighting
+			end
+			if preset == "Space" then
+				set(sky, "StarCount", 5000)
+			elseif preset == "Night" then
+				set(sky, "StarCount", 3000)
+			end
+		end)
+		if not skyboxOn then
+			local created = Lighting:FindFirstChild("KiciaSky")
+			if created then
+				created:Destroy()
+			end
+		end
+		-- Custom clock time takes priority over a skybox preset.
+		feature("ClockTime", isActive("ClockOn"), function(set)
+			set(Lighting, "ClockTime", Flags.ClockValue)
+		end)
+
+		-- Player visuals and position display
+		local character = localPlayer.Character
+		local root = getRoot()
+		positionOverlay.Visible = Flags.PositionDisplay == true
+		if Flags.PositionDisplay and root then
+			local p = root.Position
+			local values = {}
+			if Flags.PositionDisplayX ~= false then values[#values + 1] = string.format("X: %.1f", p.X) end
+			if Flags.PositionDisplayY ~= false then values[#values + 1] = string.format("Y: %.1f", p.Y) end
+			if Flags.PositionDisplayZ ~= false then values[#values + 1] = string.format("Z: %.1f", p.Z) end
+			local display = #values > 0 and table.concat(values, "   ") or "No axes selected"
+			overlayPosition.Text = display
+			if positionLabel then positionLabel.Text = "Position: " .. display end
+		elseif Flags.PositionDisplay then
+			overlayPosition.Text = "Waiting for character..."
+			if positionLabel then positionLabel.Text = "Position: waiting for character..." end
+		else
+			if positionLabel then positionLabel.Text = "Position: disabled" end
+		end
+
+		local chamsOn = isActive("SelfChams") and character ~= nil
+		feature("SelfChams", chamsOn, function(set)
+			local material = CFG.MATERIAL_ENUMS[Flags.SelfMaterial] or Enum.Material.ForceField
+			for _, part in ipairs(character:GetDescendants()) do
+				if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+					set(part, "Material", material)
+					set(part, "Color", Flags.SelfChams_c1)
+				end
+			end
+		end)
+		local outline = maintain("Outline", chamsOn, character, function(parent)
+			local highlight = Instance.new("Highlight")
+			highlight.FillTransparency = 1
+			highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			highlight.Parent = parent
+			return highlight
+		end)
+		if outline then
+			outline.OutlineColor = Flags.SelfChams_c2
+		end
+
+		feature("HideAccessories", isActive("HideAccessories") and character ~= nil, function(set)
+			for _, child in ipairs(character:GetChildren()) do
+				if child:IsA("Accessory") then
+					for _, descendant in ipairs(child:GetDescendants()) do
+						if descendant:IsA("BasePart") then
+							set(descendant, "Transparency", 1)
+						end
+					end
+				end
+			end
+		end)
+
+		local trail = maintain("Trail", isActive("Trail"), root, function(parent)
+			local top = Instance.new("Attachment")
+			top.Position = Vector3.new(0, 1, 0)
+			top.Parent = parent
+			local bottom = Instance.new("Attachment")
+			bottom.Position = Vector3.new(0, -1, 0)
+			bottom.Parent = parent
+			local newTrail = Instance.new("Trail")
+			newTrail.Attachment0 = top
+			newTrail.Attachment1 = bottom
+			newTrail.Lifetime = 0.6
+			newTrail.Transparency = NumberSequence.new(0, 1)
+			newTrail.Parent = parent
+			newTrail.Destroying:Connect(function()
+				top:Destroy()
+				bottom:Destroy()
+			end)
+			return newTrail
+		end)
+		if trail then
+			trail.Color = ColorSequence.new(Flags.Trail_c1)
+		end
+	end
+
+	-- Camera work remains per-frame to keep movement smooth.
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local camera = Workspace.CurrentCamera
+	if camera then
+		if isActive("ThirdPerson") then
+			camera.CFrame = camera.CFrame * CFrame.new(0, 0, Flags.ThirdDistance)
+			if updateVisuals and character then
+				for _, part in ipairs(character:GetDescendants()) do
+					if part:IsA("BasePart") and part.LocalTransparencyModifier ~= 0 then
+						part.LocalTransparencyModifier = 0
+					end
+				end
+			end
+		end
+		if isActive("FOVOn") and camera.FieldOfView ~= Flags.FOVValue then
+			camera.FieldOfView = Flags.FOVValue
+		end
+	end
+	if isActive("NoShake") and humanoid and humanoid.CameraOffset ~= Vector3.zero then
+		humanoid.CameraOffset = Vector3.zero
+	end
+end
+
+RunService:BindToRenderStep("KiciaVisuals", Enum.RenderPriority.Camera.Value + 1, visualStep)
+table.insert(connections, RunService.Heartbeat:Connect(voidStep))
+table.insert(connections, RunService.Heartbeat:Connect(translocateStep))
+table.insert(connections, RunService.Heartbeat:Connect(fakePositionStep))
+table.insert(connections, RunService.Heartbeat:Connect(unlockAllController.Sync))
+
+local function cleanup()
+	pcall(function()
+		RunService:UnbindFromRenderStep("KiciaVisuals")
+	end)
+	if espController then espController.Destroy() end
+	if playerChamsController then playerChamsController.Destroy() end
+	unlockAllController.Disable()
+	stopVoid()
+	setFakeCollision(false)
+	for part, canCollide in pairs(originalCollision) do
+		if part and part.Parent then
+			pcall(function()
+				part.CanCollide = canCollide
+			end)
+		end
+	end
+	table.clear(originalCollision)
+	table.clear(fakePositionParts)
+	for _, group in pairs(features) do
+		group.clear()
+	end
+	for _, instance in pairs(made) do
+		instance:Destroy()
+	end
+	table.clear(made)
+	local sky = Lighting:FindFirstChild("KiciaSky")
+	if sky then
+		sky:Destroy()
+	end
+end
+
+table.insert(
+	connections,
+	UserInputService.InputBegan:Connect(function(input, processed)
+		if activeCapture then
+			local capture = activeCapture
+			if not (isPointerPress(input) and isInside(capture.Anchor, input.Position)) then
+				if isPress(input) then
+					capture.Finish(nil)
+				else
+					local name = inputName(input)
+					if name then
+						capture.Finish(name)
+					end
+				end
+			end
+			return
+		end
+		if
+			activePopup
+			and isPointerPress(input)
+			and not isInside(activePopup.Frame, input.Position)
+			and not isInside(activePopup.Anchor, input.Position)
+		then
+			closePopup()
+		end
+		local name = inputName(input)
+		if name then
+			keyDown[name] = true
+			if not processed then
+				for _, record in ipairs(bindList) do
+					if record.Mode == "Toggle" and record.Key == name then
+						record.Toggled = not record.Toggled
+					end
+				end
+			end
+		end
+		if not processed and name == menuKey then
+			setMenuVisible(not window.Visible)
+		end
+	end)
+)
+table.insert(
+	connections,
+	UserInputService.InputEnded:Connect(function(input)
+		local name = inputName(input)
+		if name then
+			keyDown[name] = false
+		end
+	end)
+)
+screen.Destroying:Connect(function()
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+	cleanup()
+end)
+--open button by Neteless don’t steal
