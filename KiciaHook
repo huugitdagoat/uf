@@ -1418,7 +1418,7 @@ end
 CFG.fakePositionTeleport = nil
 
 -- Named GUI configurations are stored separately from Unlock All's cosmetic data.
-CFG.CONFIG_ROOT = "KiciaHook"
+CFG.CONFIG_ROOT = "Kiciav2"
 CFG.CONFIG_FOLDER = CFG.CONFIG_ROOT .. "/Configs"
 CFG.HttpService = game:GetService("HttpService")
 CFG.configNameInput = nil
@@ -1677,24 +1677,24 @@ end
 
 CFG.Menu = {
     {
-        Name = "Combat",
-        Left = {
-            {
-                Title = "Gun Combat",
-                Rows = {
-                    CFG.flagged("GunShootDebug", CFG.toggle("Gun Shoot Debug", false)),
-                },
-            },
-        },
-        Right = {
-            {
-                Title = "Melee Combat",
-                Rows = {
-                    CFG.flagged("MeleeShootDebug", CFG.toggle("Melee Shoot Debug", false)),
-                },
+    Name = "Combat",
+    Left = {
+        {
+            Title = "Gun Combat",
+            Rows = {
+                CFG.flagged("GunShootDebug", CFG.toggle("Gun Shoot Debug", false)),
             },
         },
     },
+    Right = {
+        {
+            Title = "Melee Combat",
+            Rows = {
+                CFG.flagged("MeleeShootDebug", CFG.toggle("Melee Shoot Debug", false)),
+            },
+        },
+    },
+},
     {
         Name = "Lua",
         Pages = {
