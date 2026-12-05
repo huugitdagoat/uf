@@ -1,4 +1,3 @@
-
 --// Made by philnoob (Claude Opus 5.5)
 -- open button by neteless don’t steal 
 local CFG = {}
@@ -3139,6 +3138,7 @@ table.insert(CFG.connections, CFG.RunService.Heartbeat:Connect(CFG.translocateSt
 table.insert(CFG.connections, CFG.RunService.Heartbeat:Connect(CFG.fakePositionStep))
 table.insert(CFG.connections, CFG.RunService.Heartbeat:Connect(CFG.unlockAllController.Sync))
 table.insert(CFG.connections, CFG.RunService.Heartbeat:Connect(CFG.shootDebugController.Sync))
+table.insert(CFG.connections, CFG.RunService.Heartbeat:Connect(CFG.gunModsController.Sync))
 
 CFG.cleanup = function()
 	pcall(function()
@@ -3228,4 +3228,3 @@ CFG.screen.Destroying:Connect(function()
 	end
 	CFG.cleanup()
 end)
---open button by Neteless don’t steal
