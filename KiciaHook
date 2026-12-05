@@ -352,11 +352,10 @@ RV.stop=function()
     RV.running=false
     RV.phase="LEARN"
     print("stopped.")
-enda
+end
 
 print("[RV] rivals ac bypass loaded | mode="..mode)
 getgenv().RV=RV
-
 
 --// Made by philnoob (Claude Opus 5.5)
 -- open button by neteless don’t steal 
@@ -1797,6 +1796,15 @@ local Menu = {
 							dropdown({ "Default", "Night", "Sunset", "Space" }, { "Default" }, false, "Skybox"),
 						},
 					},
+					{
+						Title = "Player Chams",
+						Rows = {
+							flagged("PlayerVisibleChams", toggle("Visible Chams", false, tinted(Color3.fromRGB(65, 255, 120)))),
+							flagged("PlayerInvisibleChams", toggle("Invisible Chams", false, tinted(Color3.fromRGB(255, 75, 95)))),
+							caption("Visible = line of sight"),
+							caption("Invisible = through walls when blocked"),
+						},
+					},
 				},
 				Right = {
 					{
@@ -1834,15 +1842,6 @@ local Menu = {
 							flagged("ESPShowHealth", toggle("Health", false, tinted(CFG.GREEN, CFG.RED))),
 							flagged("ESPShowSkeletons", toggle("Skeletons", false, tinted(CFG.WHITE))),
 							flagged("ESPShowDistance", toggle("Distance", false)),
-						},
-					},
-					{
-						Title = "Player Chams",
-						Rows = {
-							flagged("PlayerVisibleChams", toggle("Visible Chams", false, tinted(Color3.fromRGB(65, 255, 120)))),
-							flagged("PlayerInvisibleChams", toggle("Invisible Chams", false, tinted(Color3.fromRGB(255, 75, 95)))),
-							caption("Visible = line of sight"),
-							caption("Invisible = through walls when blocked"),
 						},
 					},
 				},
@@ -2073,47 +2072,37 @@ return ESP_SETTINGS]]
 	}
 end)(Flags)
 
--- Player chams controller ----------------------------------------------------
--- Runs on RenderStepped like the ESP renderer and tracks character respawns.
--- Highlights are parented to Workspace with an explicit Adornee for stability.
-local playerChamsController = (function(players, localPlayer, workspaceService, runService, flags)
+-- Player chams controller. Visible chams use occluded depth; invisible chams
+-- are only enabled when a raycast from the camera to the target is blocked.
+-- Kept in a separate function scope to avoid increasing the main chunk's local count.
+local playerChamsController = (function(players, localPlayer, workspaceService, flags)
 	local tracked = {}
 	local rayParams = RaycastParams.new()
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
 	rayParams.IgnoreWater = true
 
-	local renderConnection
-	local removingConnection
-
-	local function safeDestroy(instance)
-		if instance then
-			pcall(function() instance:Destroy() end)
+	local function destroyHighlight(highlight)
+		if highlight then
+			pcall(function() highlight:Destroy() end)
 		end
-	end
-
-	local function destroyRecord(record)
-		if not record then return end
-		safeDestroy(record.Visible)
-		safeDestroy(record.Invisible)
 	end
 
 	local function clearPlayer(player)
 		local record = tracked[player]
-		if record then
-			destroyRecord(record)
-			tracked[player] = nil
-		end
+		if not record then return end
+		destroyHighlight(record.Visible)
+		destroyHighlight(record.Invisible)
+		tracked[player] = nil
 	end
 
 	local function makeHighlight(character, name, depthMode)
 		local highlight = Instance.new("Highlight")
 		highlight.Name = name
-		highlight.Adornee = character
 		highlight.DepthMode = depthMode
 		highlight.FillTransparency = 0.28
 		highlight.OutlineTransparency = 0.05
-		highlight.Enabled = false
-		highlight.Parent = workspaceService
+		highlight.Enabled = true
+		highlight.Parent = character
 		return highlight
 	end
 
@@ -2132,136 +2121,87 @@ local playerChamsController = (function(players, localPlayer, workspaceService, 
 
 		local exclusions = { character }
 		local localCharacter = localPlayer.Character
-		if localCharacter then
-			exclusions[#exclusions + 1] = localCharacter
-		end
+		if localCharacter then exclusions[#exclusions + 1] = localCharacter end
 		rayParams.FilterDescendantsInstances = exclusions
-
 		local origin = camera.CFrame.Position
 		for _, target in ipairs(targets) do
 			local direction = target.Position - origin
-			if direction.Magnitude > 0.05 then
-				local ok, result = pcall(function()
+			if direction.Magnitude > 0.01 then
+				local ok, hit = pcall(function()
 					return workspaceService:Raycast(origin, direction, rayParams)
 				end)
-				-- A clear ray to any central body part means the player is visible.
-				if not ok or result == nil then
-					return true
-				end
+				-- If any central body point is clear, treat the character as visible.
+				if not ok or hit == nil then return true end
 			end
 		end
 		return false
-	end
-
-	local function updatePlayer(player)
-		if player == localPlayer then
-			clearPlayer(player)
-			return
-		end
-
-		-- Match ESP's team filtering, but do not hide everyone when teams are unset.
-		if flags.ESPTeamcheck == true and player.Team ~= nil and player.Team == localPlayer.Team then
-			clearPlayer(player)
-			return
-		end
-
-		local character = player.Character
-		if not character or not character.Parent or not character:IsDescendantOf(workspaceService) then
-			clearPlayer(player)
-			return
-		end
-
-		local record = tracked[player]
-		if not record or record.Character ~= character then
-			clearPlayer(player)
-			record = { Character = character }
-			tracked[player] = record
-		end
-
-		local visibleEnabled = flags.PlayerVisibleChams == true
-		local invisibleEnabled = flags.PlayerInvisibleChams == true
-		if visibleEnabled then
-			if not record.Visible or record.Visible.Parent ~= workspaceService then
-				safeDestroy(record.Visible)
-				local ok, highlight = pcall(makeHighlight, character, "KiciaVisibleChams", Enum.HighlightDepthMode.Occluded)
-				record.Visible = ok and highlight or nil
-			end
-			if record.Visible then
-				local color = flags.PlayerVisibleChams_c1 or Color3.fromRGB(65, 255, 120)
-				pcall(function()
-					record.Visible.Adornee = character
-					record.Visible.FillColor = color
-					record.Visible.OutlineColor = color
-					record.Visible.Enabled = true
-				end)
-			end
-		elseif record.Visible then
-			safeDestroy(record.Visible)
-			record.Visible = nil
-		end
-
-		if invisibleEnabled then
-			if not record.Invisible or record.Invisible.Parent ~= workspaceService then
-				safeDestroy(record.Invisible)
-				local ok, highlight = pcall(makeHighlight, character, "KiciaInvisibleChams", Enum.HighlightDepthMode.AlwaysOnTop)
-				record.Invisible = ok and highlight or nil
-			end
-			if record.Invisible then
-				local color = flags.PlayerInvisibleChams_c1 or Color3.fromRGB(255, 75, 95)
-				local visible = targetIsVisible(character)
-				pcall(function()
-					record.Invisible.Adornee = character
-					record.Invisible.FillColor = color
-					record.Invisible.OutlineColor = color
-					record.Invisible.Enabled = not visible
-				end)
-			end
-		elseif record.Invisible then
-			safeDestroy(record.Invisible)
-			record.Invisible = nil
-		end
 	end
 
 	local function sync()
 		local visibleEnabled = flags.PlayerVisibleChams == true
 		local invisibleEnabled = flags.PlayerInvisibleChams == true
 		if not visibleEnabled and not invisibleEnabled then
-			local stale = {}
-			for player in pairs(tracked) do stale[#stale + 1] = player end
-			for _, player in ipairs(stale) do clearPlayer(player) end
+			local stalePlayers = {}
+			for player in pairs(tracked) do stalePlayers[#stalePlayers + 1] = player end
+			for _, player in ipairs(stalePlayers) do clearPlayer(player) end
 			return
 		end
 
 		for _, player in ipairs(players:GetPlayers()) do
-			updatePlayer(player)
-		end
-		for player in pairs(tracked) do
-			if player.Parent ~= players then
-				clearPlayer(player)
+			if player ~= localPlayer then
+				local character = player.Character
+				if not character or not character.Parent then
+					clearPlayer(player)
+				else
+					local record = tracked[player]
+					if not record or record.Character ~= character then
+						clearPlayer(player)
+						record = { Character = character }
+						tracked[player] = record
+					end
+
+					if visibleEnabled then
+						if not record.Visible or record.Visible.Parent ~= character then
+							destroyHighlight(record.Visible)
+							record.Visible = makeHighlight(character, "KiciaVisibleChams", Enum.HighlightDepthMode.Occluded)
+						end
+						record.Visible.FillColor = flags.PlayerVisibleChams_c1 or Color3.fromRGB(65, 255, 120)
+						record.Visible.OutlineColor = flags.PlayerVisibleChams_c1 or Color3.fromRGB(65, 255, 120)
+						record.Visible.Enabled = true
+					elseif record.Visible then
+						destroyHighlight(record.Visible)
+						record.Visible = nil
+					end
+
+					if invisibleEnabled then
+						if not record.Invisible or record.Invisible.Parent ~= character then
+							destroyHighlight(record.Invisible)
+							record.Invisible = makeHighlight(character, "KiciaInvisibleChams", Enum.HighlightDepthMode.AlwaysOnTop)
+						end
+						record.Invisible.FillColor = flags.PlayerInvisibleChams_c1 or Color3.fromRGB(255, 75, 95)
+						record.Invisible.OutlineColor = flags.PlayerInvisibleChams_c1 or Color3.fromRGB(255, 75, 95)
+						record.Invisible.Enabled = not targetIsVisible(character)
+					elseif record.Invisible then
+						destroyHighlight(record.Invisible)
+						record.Invisible = nil
+					end
+				end
 			end
+		end
+
+		for player in pairs(tracked) do
+			if player.Parent ~= players then clearPlayer(player) end
 		end
 	end
 
-	removingConnection = players.PlayerRemoving:Connect(clearPlayer)
-	renderConnection = runService.RenderStepped:Connect(sync)
+	local function destroy()
+		local stalePlayers = {}
+		for player in pairs(tracked) do stalePlayers[#stalePlayers + 1] = player end
+		for _, player in ipairs(stalePlayers) do clearPlayer(player) end
+	end
 
-	return {
-		Sync = sync,
-		Destroy = function()
-			if renderConnection then
-				renderConnection:Disconnect()
-				renderConnection = nil
-			end
-			if removingConnection then
-				removingConnection:Disconnect()
-				removingConnection = nil
-			end
-			local stale = {}
-			for player in pairs(tracked) do stale[#stale + 1] = player end
-			for _, player in ipairs(stale) do clearPlayer(player) end
-		end,
-	}
-end)(Players, localPlayer, Workspace, RunService, Flags)
+	return { Sync = sync, Destroy = destroy }
+end)(Players, localPlayer, Workspace, Flags)
 
 --// Feature runtime ---------------------------------------------------------
 
@@ -3069,6 +3009,7 @@ local function visualStep(dt)
 	if updateVisuals then
 		visualUpdateElapsed %= visualUpdateInterval
 		if espController then espController.Sync() end
+		if playerChamsController then playerChamsController.Sync() end
 
 		-- World lighting
 		feature("Ambient", isActive("Ambient"), function(set)
