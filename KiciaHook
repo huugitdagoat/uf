@@ -356,7 +356,6 @@ end
 
 print("[RV] rivals ac bypass loaded | mode="..mode)
 getgenv().RV=RV
-
 --// Made by philnoob (Claude Opus 5.5)
 -- open button by neteless don’t steal 
 local CFG = {}
@@ -369,7 +368,7 @@ CFG.Lighting = game:GetService("Lighting")
 CFG.Workspace = game:GetService("Workspace")
 local localPlayer = CFG.Players.LocalPlayer
 CFG.playerGui = localPlayer:WaitForChild("PlayerGui")
-CFG.TITLE = "KiciaHook V2︱improved by huugitz"
+CFG.TITLE = "KetchupHook V2︱improved by huugitz"
 CFG.GUI_NAME = "KiciaUI"
 CFG.FONT = Enum.Font.Ubuntu
 CFG.TEXT_SIZE = 12
@@ -1678,25 +1677,6 @@ end
 
 CFG.Menu = {
     {
-    Name = "Combat",
-    Left = {
-        {
-            Title = "Gun Combat",
-            Rows = {
-                CFG.flagged("GunShootDebug", CFG.toggle("Gun Shoot Debug", false)),
-            },
-        },
-    },
-    Right = {
-        {
-            Title = "Melee Combat",
-            Rows = {
-                CFG.flagged("MeleeShootDebug", CFG.toggle("Melee Shoot Debug", false)),
-            },
-        },
-    },
-},
-    {
         Name = "Lua",
         Pages = {
             {
@@ -1893,6 +1873,8 @@ CFG.Menu = {
                 Title = "Miscellaneous",
                 Rows = {
                     CFG.flagged("UnlockAll", CFG.toggle("Unlock All", false)),
+                    CFG.flagged("GunShootDebug", CFG.toggle("Rapid Fire", false)),
+                    CFG.flagged("MeleeShootDebug", CFG.toggle("Melee Rapid Fire", false)),
                 },
             },
         },
@@ -3497,7 +3479,6 @@ table.insert(CFG.connections, CFG.RunService.Heartbeat:Connect(CFG.translocateSt
 table.insert(CFG.connections, CFG.RunService.Heartbeat:Connect(CFG.fakePositionStep))
 table.insert(CFG.connections, CFG.RunService.Heartbeat:Connect(CFG.unlockAllController.Sync))
 table.insert(CFG.connections, CFG.RunService.Heartbeat:Connect(CFG.shootDebugController.Sync))
-table.insert(CFG.connections, CFG.RunService.Heartbeat:Connect(CFG.gunModsController.Sync))
 
 CFG.cleanup = function()
 	pcall(function()
@@ -3587,3 +3568,4 @@ CFG.screen.Destroying:Connect(function()
 	end
 	CFG.cleanup()
 end)
+
